@@ -708,3 +708,69 @@ def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monk
     finally:
         r_stop = client.post("/api/tester/listener", json={"action": "stop"})
         assert r_stop.status_code == 200 and r_stop.json()["running"] is False
+
+
+def test_web_panel_port_config_api_and_cli(isolated_dirs, monkeypatch, capsys):
+    import json
+    import socket
+    from fastapi.testclient import TestClient
+
+    conf_dir, _ = isolated_dirs
+    monkeypatch.setattr(web_mod, "CONFIG_DIR", conf_dir)
+    monkeypatch.setattr(web_mod, "WEB_CONFIG_FILE", conf_dir / "web_config.yaml")
+    monkeypatch.setattr(web_mod, "_service_state", lambda unit: "inactive")
+    monkeypatch.setattr(web_mod, "_sync_web_systemd_unit", lambda: False)
+    monkeypatch.setattr(web_mod, "_allow_ufw_tcp_port", lambda port: None)
+    web_mod.ensure_web_config(initial_password="port-pass")
+
+    client = TestClient(web_mod.app)
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "port-pass"}).status_code == 200
+
+    # Default port is 8080
+    r_get = client.get("/api/system/web-port")
+    assert r_get.status_code == 200
+    assert r_get.json()["port"] == 8080
+    assert client.get("/api/overview").json()["web_port"] == 8080
+
+    # Find a free ephemeral port and switch to it
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    free_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+
+    r_set = client.post("/api/system/web-port", json={"port": free_port})
+    assert r_set.status_code == 200
+    assert r_set.json()["port"] == free_port
+    assert web_mod.get_web_port() == free_port
+    assert client.get("/api/overview").json()["web_port"] == free_port
+
+    # Invalid port rejected by Pydantic
+    assert client.post("/api/system/web-port", json={"port": 70000}).status_code == 422
+
+    # Occupied port rejected cleanly without overwriting saved port
+    busy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    busy_sock.bind(("0.0.0.0", 0))
+    busy_sock.listen(1)
+    busy_port = busy_sock.getsockname()[1]
+    try:
+        r_busy = client.post("/api/system/web-port", json={"port": busy_port})
+        assert r_busy.status_code == 400
+        assert "unavailable" in r_busy.json()["detail"].lower()
+        assert web_mod.get_web_port() == free_port
+    finally:
+        busy_sock.close()
+
+    # CLI web-port get & set
+    assert main_mod.cmd_web_port(None, as_json=True) == 0
+    out_get = json.loads(capsys.readouterr().out)
+    assert out_get["port"] == free_port
+
+    probe_sock2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe_sock2.bind(("127.0.0.1", 0))
+    free_port2 = probe_sock2.getsockname()[1]
+    probe_sock2.close()
+
+    assert main_mod.cmd_web_port(str(free_port2), as_json=True) == 0
+    out_set = json.loads(capsys.readouterr().out)
+    assert out_set["ok"] is True and out_set["port"] == free_port2
+    assert web_mod.get_web_port() == free_port2

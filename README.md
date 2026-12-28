@@ -11,7 +11,7 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.5.1
+                                    v4.6.0
 ```
 
 ## ✨ Features
@@ -51,14 +51,15 @@ Both **L2TPv3** and **EasyTier** run simultaneously — simply choose the tunnel
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.5.1
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.6.0
 ```
 
 ## 🚀 Quick Start
 
 ```bash
 sudo vortexl2                 # Unified interactive TUI panel
-sudo vortexl2 web --port 8080 # Start Liquid Glass Web Panel
+sudo vortexl2 web             # Start Liquid Glass Web Panel (uses configured port)
+sudo vortexl2 web-port 9090   # Change persistent Web Panel port (default: 8080)
 sudo vortexl2 test 1.2.3.4    # Probe remote server & find best tunnel
 sudo vortexl2 probe-listen    # Enable two-way probe listener on remote server
 sudo vortexl2 status --json   # Machine-readable status (L2TPv3 + EasyTier)

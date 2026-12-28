@@ -1,6 +1,6 @@
 """VortexL2 - L2TPv3 & EasyTier Tunnel Manager"""
 
-__version__ = "4.5.1"
+__version__ = "4.6.0"
 __author__ = "Iliya-Developer"
 
 from .config import TunnelConfig, ConfigManager

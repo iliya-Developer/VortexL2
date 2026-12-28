@@ -5,7 +5,7 @@
 #
 # Usage:
 #   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh)
-#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.5.1
+#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.6.0
 #
 
 set -e
@@ -326,7 +326,7 @@ echo -e "${GREEN}============================================${NC}"
 echo ""
 echo -e "${CYAN}Next steps:${NC}"
 echo -e "  1. Interactive TUI:  ${GREEN}sudo vortexl2${NC}"
-echo -e "  2. Web Panel (CLI):  ${GREEN}sudo vortexl2 web --port 8080${NC}"
+echo -e "  2. Web Panel (CLI):  ${GREEN}sudo vortexl2 web${NC}  (change port: ${GREEN}sudo vortexl2 web-port 9090${NC})"
 echo -e "  3. Web Panel (24/7): ${GREEN}sudo systemctl enable --now vortexl2-web.service${NC}"
 echo -e "  4. Create L2TPv3 & EasyTier tunnels simultaneously from Web Panel or TUI"
 echo ""

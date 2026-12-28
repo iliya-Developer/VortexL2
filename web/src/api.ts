@@ -42,6 +42,7 @@ export interface HostMetrics {
 
 export interface OverviewResponse {
   version: string;
+  web_port?: number;
   engines?: string[];
   forward_mode: "none" | "haproxy" | "socat" | "nftables";
   timestamp: string;

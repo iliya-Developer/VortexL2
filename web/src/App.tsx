@@ -115,6 +115,10 @@ export function App() {
     "vortexl2-web.service",
   ]);
   const [logOutput, setLogOutput] = useState("");
+  const [webPort, setWebPort] = useState<number>(8080);
+  const [webPortInput, setWebPortInput] = useState<string>("8080");
+  const [webPortBusy, setWebPortBusy] = useState(false);
+  const [webPortRedirectUrl, setWebPortRedirectUrl] = useState<string | null>(null);
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
@@ -158,6 +162,7 @@ export function App() {
     try {
       const data = await apiFetch<OverviewResponse>("/api/overview");
       setOverview(data);
+      if (data.web_port) setWebPort(data.web_port);
       const totalRx = data.tunnels.reduce((s, x) => s + (x.rx_mbps || 0), 0);
       const totalTx = data.tunnels.reduce((s, x) => s + (x.tx_mbps || 0), 0);
       setHistory((prev) => [...prev.slice(-29), { time: data.timestamp, rxMbps: totalRx, txMbps: totalTx }]);
@@ -218,6 +223,18 @@ export function App() {
     }
   }, []);
 
+  const refreshWebPort = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ port: number }>("/api/system/web-port");
+      if (res.port) {
+        setWebPort(res.port);
+        setWebPortInput(String(res.port));
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     if (!authenticated) return;
     refreshOverview();
@@ -236,8 +253,11 @@ export function App() {
     if (tab === "tunnels" || tab === "overview") refreshTunnels();
     if (tab === "dns") refreshDns();
     if (tab === "tester") refreshListenerStatus();
-    if (tab === "logs") refreshLogs();
-  }, [authenticated, tab, refreshTunnels, refreshDns, refreshListenerStatus, refreshLogs]);
+    if (tab === "logs") {
+      refreshLogs();
+      refreshWebPort();
+    }
+  }, [authenticated, tab, refreshTunnels, refreshDns, refreshListenerStatus, refreshLogs, refreshWebPort]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -458,6 +478,59 @@ export function App() {
     setTunnelPrefill(prefill);
     setTunnelModalMode(prefill?.mode || fallbackMode);
     setTunnelModalOpen(true);
+  };
+
+  const handleChangeWebPort = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = Number(webPortInput);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      pushToast("negative", "Port must be between 1 and 65535");
+      return;
+    }
+    setWebPortBusy(true);
+    setWebPortRedirectUrl(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        port: number;
+        restarting: boolean;
+        message: string;
+      }>("/api/system/web-port", {
+        method: "POST",
+        body: JSON.stringify({ port: parsed }),
+      });
+      setWebPort(res.port);
+      setWebPortInput(String(res.port));
+      if (res.restarting) {
+        const nextUrlObj = new URL(window.location.href);
+        nextUrlObj.port = String(res.port);
+        const nextUrl = nextUrlObj.toString();
+        const healthUrl = `${nextUrlObj.origin}/api/health`;
+        setWebPortRedirectUrl(nextUrl);
+        pushToast("positive", `Port changed to ${res.port}. Restarting panel & redirecting...`);
+        const startedAt = Date.now();
+        const poll = async () => {
+          if (Date.now() - startedAt > 9000) return;
+          try {
+            await fetch(healthUrl, {
+              mode: "no-cors",
+              cache: "no-store",
+            });
+            window.location.href = nextUrl;
+            return;
+          } catch {
+            setTimeout(poll, 500);
+          }
+        };
+        setTimeout(poll, 900);
+      } else {
+        pushToast("positive", res.message);
+      }
+    } catch (err: any) {
+      pushToast("negative", err.message || "Failed to update web panel port");
+    } finally {
+      setWebPortBusy(false);
+    }
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
@@ -1856,23 +1929,62 @@ export function App() {
                 <pre className="log-view">{logOutput || "No logs available"}</pre>
               </section>
 
-              <div className="grid grid-2">
-                <section className="glass-card">
-                  <h2 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 600 }}>{t.changePasswordTitle}</h2>
-                  <form onSubmit={handleChangePassword} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    <div className="field">
-                      <label className="field-label">Current Password</label>
-                      <input className="input" type="password" value={curPw} onChange={(e) => setCurPw(e.target.value)} required />
+              <div className="grid grid-2 grid-start">
+                <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                  <section className="glass-card">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+                      <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.webPortTitle}</h2>
+                      <span className="pill pill-accent mono">:{webPort}</span>
                     </div>
-                    <div className="field">
-                      <label className="field-label">New Password</label>
-                      <input className="input" type="password" minLength={4} value={newPw} onChange={(e) => setNewPw(e.target.value)} required />
-                    </div>
-                    <button type="submit" className="btn btn-primary" style={{ alignSelf: "flex-start" }}>
-                      {t.save}
-                    </button>
-                  </form>
-                </section>
+                    <form onSubmit={handleChangeWebPort} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                      <div className="field">
+                        <label className="field-label">{t.webPortLabel}</label>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={webPortInput}
+                          onChange={(e) => setWebPortInput(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <p style={{ margin: 0, fontSize: 12, color: "var(--ink-muted)" }}>
+                        Persists to web_config.yaml, opens UFW if active, and restarts vortexl2-web.service. Ensure the port is open in your Cloud Security Group.
+                      </p>
+                      {webPortRedirectUrl && (
+                        <div className="pill pill-positive" style={{ height: "auto", padding: "8px 12px", borderRadius: 10, whiteSpace: "normal" }}>
+                          <span>
+                            Restarting on :{webPort} —{" "}
+                            <a href={webPortRedirectUrl} style={{ color: "inherit", textDecoration: "underline" }}>
+                              Open {webPortRedirectUrl}
+                            </a>
+                          </span>
+                        </div>
+                      )}
+                      <button type="submit" className="btn btn-primary" style={{ alignSelf: "flex-start" }} disabled={webPortBusy}>
+                        {webPortBusy ? "..." : t.applyWebPort}
+                      </button>
+                    </form>
+                  </section>
+
+                  <section className="glass-card">
+                    <h2 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 600 }}>{t.changePasswordTitle}</h2>
+                    <form onSubmit={handleChangePassword} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                      <div className="field">
+                        <label className="field-label">Current Password</label>
+                        <input className="input" type="password" value={curPw} onChange={(e) => setCurPw(e.target.value)} required />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">New Password</label>
+                        <input className="input" type="password" minLength={4} value={newPw} onChange={(e) => setNewPw(e.target.value)} required />
+                      </div>
+                      <button type="submit" className="btn btn-primary" style={{ alignSelf: "flex-start" }}>
+                        {t.save}
+                      </button>
+                    </form>
+                  </section>
+                </div>
 
                 <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <h2 style={{ margin: "0 0 4px", fontSize: 15, fontWeight: 600 }}>{t.cliRefTitle}</h2>
@@ -1883,7 +1995,8 @@ export function App() {
                     "sudo vortexl2 probe-listen --port 20999",
                     "sudo vortexl2 restart all",
                     "sudo vortexl2 monitor",
-                    "sudo vortexl2 web --port 8080",
+                    `sudo vortexl2 web-port ${webPort}`,
+                    `sudo vortexl2 web --port ${webPort}`,
                   ].map((cmd) => (
                     <div
                       key={cmd}
@@ -1898,7 +2011,7 @@ export function App() {
                         border: "1px solid var(--glass-border)",
                       }}
                     >
-                      <code className="mono" style={{ fontSize: 12, overflowWrap: "anywhere" }}>
+                      <code className="mono" style={{ fontSize: 12, overflowWrap: "anywhere", minWidth: 0 }}>
                         {cmd}
                       </code>
                       <button type="button" className="btn btn-sm" onClick={() => handleCopy(cmd)}>

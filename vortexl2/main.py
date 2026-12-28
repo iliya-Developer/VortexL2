@@ -1318,8 +1318,14 @@ def handle_live_monitor():
 
 
 def handle_web_panel_menu():
-    """Manage VortexL2 Web Panel service and password."""
-    from vortexl2.web_server import ensure_web_config
+    """Manage VortexL2 Web Panel service, port, and password."""
+    from vortexl2.web_server import (
+        _allow_ufw_tcp_port,
+        _sync_web_systemd_unit,
+        ensure_web_config,
+        get_web_port,
+        set_web_port,
+    )
     from vortexl2.ui import get_local_ip
 
     while True:
@@ -1328,37 +1334,51 @@ def handle_web_panel_menu():
         active = res.returncode == 0 and res.stdout.strip() == "active"
         status_label = "[green]Running[/]" if active else "[red]Stopped[/]"
         cfg = ensure_web_config()
+        port = get_web_port(cfg)
         ip = get_local_ip() or "YOUR_SERVER_IP"
 
         ui.console.print(f"[bold]Web Panel Service:[/] {status_label}")
-        ui.console.print(f"[bold]URL:[/] [cyan]http://{ip}:8080[/]")
+        ui.console.print(f"[bold]URL:[/] [cyan]http://{ip}:{port}[/]")
+        ui.console.print(f"[bold]Port:[/] [white]{port}[/]")
         ui.console.print(f"[bold]Username:[/] [white]{cfg.get('username', 'admin')}[/]")
         if cfg.get("initial_password_hint"):
             ui.console.print(f"[bold]Initial Password:[/] [yellow]{cfg['initial_password_hint']}[/]")
         ui.console.print()
         ui.console.print("  [bold cyan][1][/] Enable & Start Web Panel")
         ui.console.print("  [bold cyan][2][/] Stop & Disable Web Panel")
-        ui.console.print("  [bold cyan][3][/] Set / Reset Admin Password")
-        ui.console.print("  [bold cyan][4][/] View Web Panel Logs")
+        ui.console.print("  [bold cyan][3][/] Change Web Panel Port")
+        ui.console.print("  [bold cyan][4][/] Set / Reset Admin Password")
+        ui.console.print("  [bold cyan][5][/] View Web Panel Logs")
         ui.console.print("  [bold cyan][0][/] Back")
 
         choice = ui.Prompt.ask("\n[bold cyan]Select option[/]", default="0")
         if choice == "0":
             break
         elif choice == "1":
-            repo_root = Path(__file__).resolve().parent.parent
-            svc_src = repo_root / "systemd" / "vortexl2-web.service"
-            if svc_src.exists() and not Path("/etc/systemd/system/vortexl2-web.service").exists():
-                shutil.copy2(svc_src, "/etc/systemd/system/vortexl2-web.service")
-                subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+            _sync_web_systemd_unit()
+            _allow_ufw_tcp_port(port)
             subprocess.run(["systemctl", "enable", "--now", "vortexl2-web.service"], capture_output=True)
-            ui.show_success(f"Web Panel started at http://{ip}:8080")
+            ui.show_success(f"Web Panel started at http://{ip}:{port}")
             ui.wait_for_enter()
         elif choice == "2":
             subprocess.run(["systemctl", "disable", "--now", "vortexl2-web.service"], capture_output=True)
             ui.show_success("Web Panel stopped and disabled.")
             ui.wait_for_enter()
         elif choice == "3":
+            port_str = ui.Prompt.ask("[bold cyan]Enter new Web Panel port (1-65535)[/]", default=str(port))
+            try:
+                new_port = int(port_str.strip())
+            except ValueError:
+                ui.show_error("Invalid port number.")
+                ui.wait_for_enter()
+                continue
+            ok, msg, _ = set_web_port(new_port, restart_mode="sync")
+            if ok:
+                ui.show_success(f"{msg}\nURL: http://{ip}:{new_port}")
+            else:
+                ui.show_error(msg)
+            ui.wait_for_enter()
+        elif choice == "4":
             new_pw = ui.Prompt.ask("[bold cyan]Enter new admin password (min 4 chars)[/]", password=True)
             if len(new_pw) < 4:
                 ui.show_error("Password must be at least 4 characters.")
@@ -1366,7 +1386,7 @@ def handle_web_panel_menu():
                 ensure_web_config(initial_password=new_pw)
                 ui.show_success("Admin password updated.")
             ui.wait_for_enter()
-        elif choice == "4":
+        elif choice == "5":
             logs = subprocess.run(
                 ["journalctl", "-u", "vortexl2-web.service", "-n", "30", "--no-pager"],
                 capture_output=True,
@@ -1374,6 +1394,41 @@ def handle_web_panel_menu():
             )
             ui.show_output(logs.stdout or logs.stderr or "No logs available", "Web Panel Logs")
             ui.wait_for_enter()
+
+
+def cmd_web_port(port_arg: Optional[str] = None, as_json: bool = False) -> int:
+    """Non-interactive CLI: get or set the persistent Web Panel port."""
+    import json
+    from vortexl2.web_server import ensure_web_config, get_web_host, get_web_port, set_web_port
+
+    if port_arg is None:
+        cfg = ensure_web_config()
+        port = get_web_port(cfg)
+        host = get_web_host(cfg)
+        if as_json:
+            print(json.dumps({"port": port, "host": host}, indent=2))
+        else:
+            print(f"Web Panel Port: {port} (host: {host})")
+        return 0
+
+    try:
+        new_port = int(str(port_arg).strip())
+    except ValueError:
+        err = f"Invalid port number: {port_arg}"
+        if as_json:
+            print(json.dumps({"ok": False, "error": err}))
+        else:
+            ui.show_error(err)
+        return 1
+
+    ok, msg, info = set_web_port(new_port, restart_mode="sync")
+    if as_json:
+        print(json.dumps({"ok": ok, "message": msg, **info}, indent=2))
+    elif ok:
+        ui.show_success(msg)
+    else:
+        ui.show_error(msg)
+    return 0 if ok else 1
 
 
 def cmd_list(as_json: bool = False) -> int:
@@ -1561,10 +1616,12 @@ Commands:
   test <ip>           Test remote server across L2TPv3 & EasyTier transports
   probe-listen        Run two-way probe listener on this server
   web                 Start the Liquid Glass Web Control Panel
+  web-port [port]     Show or change the persistent Web Panel port
 
 Examples:
   sudo vortexl2
   sudo vortexl2 web --port 8080
+  sudo vortexl2 web-port 9090
   sudo vortexl2 test 1.2.3.4
   sudo vortexl2 probe-listen --port 20999
   sudo vortexl2 status --json
@@ -1577,30 +1634,35 @@ Examples:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["apply", "list", "status", "restart", "monitor", "web", "test", "probe-listen"],
+        choices=["apply", "list", "status", "restart", "monitor", "web", "web-port", "test", "probe-listen"],
         help="Command to run",
     )
     parser.add_argument(
         "target",
         nargs="?",
-        default="all",
-        help="Target tunnel name / 'all' / 'forwards' (restart) or remote IP (test)",
+        default=None,
+        help="Target tunnel name / 'all' / 'forwards' (restart), remote IP (test), or port (web-port)",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Output JSON (for list, status, and test commands)",
+        help="Output JSON (for list, status, test, and web-port commands)",
     )
     parser.add_argument(
         "--host",
-        default="0.0.0.0",
-        help="Bind host for web panel (default: 0.0.0.0)",
+        default=None,
+        help="Bind host for web panel (default: configured host or 0.0.0.0)",
     )
     parser.add_argument(
         "--port",
         type=int,
         default=None,
-        help="Port (default: 8080 for web, 20999 for test/probe-listen)",
+        help="Port (default: configured web port / 8080 for web, 20999 for test/probe-listen)",
+    )
+    parser.add_argument(
+        "--save",
+        action="store_true",
+        help="Persist --port/--host to web_config.yaml when running 'web'",
     )
     parser.add_argument(
         "--token",
@@ -1635,14 +1697,14 @@ Examples:
         sys.exit(cmd_status(as_json=args.json))
     elif args.command == "restart":
         check_root()
-        sys.exit(cmd_restart(target=args.target))
+        sys.exit(cmd_restart(target=args.target or "all"))
     elif args.command == "monitor":
         check_root()
         handle_live_monitor()
     elif args.command == "test":
         check_root()
         sys.exit(cmd_test(
-            target=args.target,
+            target=args.target or "",
             port=args.port or 20999,
             token=args.token,
             count=args.count,
@@ -1651,10 +1713,24 @@ Examples:
     elif args.command == "probe-listen":
         check_root()
         sys.exit(cmd_probe_listen(port=args.port or 20999, token=args.token))
+    elif args.command == "web-port":
+        port_val = str(args.port) if args.port is not None else args.target
+        if port_val is not None:
+            check_root()
+        sys.exit(cmd_web_port(port_val, as_json=args.json))
     elif args.command == "web":
         check_root()
-        from vortexl2.web_server import run_web_server
-        run_web_server(host=args.host, port=args.port or 8080, password=args.password)
+        from vortexl2.web_server import get_web_port, run_web_server, set_web_port
+        if args.save and (args.port is not None or args.host is not None):
+            ok, msg, _ = set_web_port(
+                args.port if args.port is not None else get_web_port(),
+                host=args.host,
+                restart_mode="none",
+            )
+            if not ok:
+                ui.show_error(msg)
+                sys.exit(1)
+        run_web_server(host=args.host, port=args.port, password=args.password)
     else:
         main_menu()
 

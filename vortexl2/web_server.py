@@ -81,6 +81,9 @@ from vortexl2.ui import get_local_ip, is_valid_ip, is_valid_ip_or_cidr
 
 WEB_CONFIG_FILE = CONFIG_DIR / "web_config.yaml"
 STATIC_DIR = Path(__file__).resolve().parent / "web_static"
+SYSTEMD_WEB_UNIT = Path("/etc/systemd/system/vortexl2-web.service")
+DEFAULT_WEB_HOST = "0.0.0.0"
+DEFAULT_WEB_PORT = 8080
 SESSION_COOKIE = "vortexl2_session"
 SESSION_TTL_SEC = 86400 * 7  # 7 days
 
@@ -131,6 +134,168 @@ def ensure_web_config(initial_password: Optional[str] = None) -> Dict[str, Any]:
     if not initial_password:
         print(f"[VortexL2 Web] Generated initial admin password: {generated_pw}")
     return data
+
+
+def save_web_config(cfg: Dict[str, Any]) -> None:
+    """Persist web_config.yaml securely."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    WEB_CONFIG_FILE.write_text(yaml.safe_dump(cfg, default_flow_style=False))
+    os.chmod(WEB_CONFIG_FILE, 0o600)
+
+
+def get_web_port(cfg: Optional[Dict[str, Any]] = None) -> int:
+    """Return configured web panel port (default 8080)."""
+    data = cfg if cfg is not None else ensure_web_config()
+    try:
+        port = int(data.get("web_port", DEFAULT_WEB_PORT))
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_WEB_PORT
+
+
+def get_web_host(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Return configured web panel bind host (default 0.0.0.0)."""
+    data = cfg if cfg is not None else ensure_web_config()
+    host = str(data.get("web_host") or DEFAULT_WEB_HOST).strip()
+    return host or DEFAULT_WEB_HOST
+
+
+def _sync_web_systemd_unit() -> bool:
+    """Ensure /etc/systemd/system/vortexl2-web.service reads port from web_config.yaml."""
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        return False
+    if not SYSTEMD_WEB_UNIT.parent.exists():
+        return False
+    repo_root = Path(__file__).resolve().parent.parent
+    svc_src = repo_root / "systemd" / "vortexl2-web.service"
+    if not svc_src.exists():
+        return False
+    needs_update = not SYSTEMD_WEB_UNIT.exists()
+    if not needs_update:
+        try:
+            current_txt = SYSTEMD_WEB_UNIT.read_text()
+            if "--port " in current_txt:
+                needs_update = True
+        except Exception:
+            needs_update = True
+    if needs_update:
+        shutil.copy2(svc_src, SYSTEMD_WEB_UNIT)
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=10)
+        return True
+    return False
+
+
+def _allow_ufw_tcp_port(port: int) -> Optional[str]:
+    """If UFW is active and running as root, allow TCP port for the web panel."""
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        return None
+    ufw_bin = shutil.which("ufw")
+    if not ufw_bin:
+        return None
+    try:
+        st = subprocess.run([ufw_bin, "status"], capture_output=True, text=True, timeout=4)
+        if st.returncode != 0 or "Status: active" not in (st.stdout or ""):
+            return None
+        subprocess.run([ufw_bin, "allow", f"{port}/tcp"], capture_output=True, timeout=4)
+        return f"UFW rule added for TCP {port}"
+    except Exception:
+        return None
+
+
+def _check_tcp_port_available(host: str, port: int) -> tuple[bool, Optional[str]]:
+    """Verify a TCP port can be bound on the target host."""
+    bind_host = host if host and host != "0.0.0.0" else "0.0.0.0"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_host, int(port)))
+        return True, None
+    except OSError as exc:
+        return False, str(exc)
+    finally:
+        sock.close()
+
+
+def set_web_port(
+    new_port: int,
+    host: Optional[str] = None,
+    restart_mode: str = "none",
+) -> tuple[bool, str, Dict[str, Any]]:
+    """Validate, persist, and optionally apply a new web panel port."""
+    try:
+        port_int = int(new_port)
+    except (TypeError, ValueError):
+        return False, "Port must be an integer between 1 and 65535", {}
+    if not (1 <= port_int <= 65535):
+        return False, "Port must be between 1 and 65535", {}
+
+    cfg = ensure_web_config()
+    current_port = get_web_port(cfg)
+    bind_host = (host.strip() if host else get_web_host(cfg)) or DEFAULT_WEB_HOST
+
+    probe_st = get_probe_server_status()
+    if probe_st.get("running") and int(probe_st.get("port", 0)) == port_int:
+        return False, f"Port {port_int} is currently in use by the Probe Listener", {}
+
+    if port_int != current_port:
+        avail, err = _check_tcp_port_available(bind_host, port_int)
+        if not avail:
+            return False, f"Port {port_int} is unavailable: {err}", {}
+
+    cfg["web_port"] = port_int
+    cfg["web_host"] = bind_host
+    save_web_config(cfg)
+
+    _sync_web_systemd_unit()
+    ufw_note = _allow_ufw_tcp_port(port_int)
+
+    service_active = _service_state("vortexl2-web.service") == "active"
+    restarting = False
+
+    if port_int == current_port and host is None:
+        msg = f"Web panel is already configured on port {port_int}"
+    elif service_active and restart_mode == "async":
+        subprocess.Popen(
+            ["sh", "-c", "sleep 0.6 && systemctl --no-block restart vortexl2-web.service"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        restarting = True
+        msg = f"Web panel port changed to {port_int}. Restarting service..."
+    elif service_active and restart_mode == "sync":
+        res = subprocess.run(
+            ["systemctl", "restart", "vortexl2-web.service"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode != 0:
+            err_txt = (res.stderr or res.stdout or "systemctl restart failed").strip()
+            return False, f"Port saved as {port_int}, but service restart failed: {err_txt}", {
+                "port": port_int,
+                "host": bind_host,
+                "service_active": service_active,
+                "restarting": False,
+            }
+        msg = f"Web panel port changed to {port_int} and service restarted."
+    else:
+        msg = f"Web panel port saved as {port_int}."
+        if not service_active:
+            msg += " Restart 'sudo vortexl2 web' (or start vortexl2-web.service) to apply."
+
+    if ufw_note:
+        msg = f"{msg} ({ufw_note})"
+
+    return True, msg, {
+        "port": port_int,
+        "host": bind_host,
+        "service_active": service_active,
+        "restarting": restarting,
+        "ufw_note": ufw_note,
+    }
 
 
 def _sign_token(username: str, secret_key: str) -> str:
@@ -283,6 +448,10 @@ class TunnelTestRequest(BaseModel):
     port: int = Field(default=DEFAULT_PROBE_PORT, ge=1, le=65535)
     token: str = DEFAULT_PROBE_TOKEN
     count: int = Field(default=5, ge=2, le=15)
+
+
+class WebPortRequest(BaseModel):
+    port: int = Field(ge=1, le=65535)
 
 
 # ============================================
@@ -477,6 +646,7 @@ async def api_overview(user: str = Depends(require_auth)):
         snap, new_samples = collect_live_snapshot(_prev_samples)
         _prev_samples = new_samples
         snap["version"] = __version__
+        snap["web_port"] = get_web_port()
         snap["local_public_ip"] = get_local_ip()
         snap["host"] = _collect_host_metrics()
         et_tunnels = EasyTierConfigManager().get_all_tunnels()
@@ -1110,6 +1280,30 @@ async def api_tcp_optimize(user: str = Depends(require_auth)):
     return await asyncio.to_thread(_opt)
 
 
+@app.get("/api/system/web-port")
+async def api_get_web_port(user: str = Depends(require_auth)):
+    def _get():
+        cfg = ensure_web_config()
+        return {
+            "port": get_web_port(cfg),
+            "host": get_web_host(cfg),
+            "service_state": _service_state("vortexl2-web.service"),
+        }
+
+    return await asyncio.to_thread(_get)
+
+
+@app.post("/api/system/web-port")
+async def api_set_web_port(body: WebPortRequest, user: str = Depends(require_auth)):
+    def _set():
+        ok, msg, info = set_web_port(body.port, restart_mode="async")
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"ok": True, "message": msg, **info}
+
+    return await asyncio.to_thread(_set)
+
+
 @app.get("/api/tester/listener")
 async def api_tester_listener_status(user: str = Depends(require_auth)):
     cfg = ensure_web_config()
@@ -1225,14 +1419,16 @@ async def serve_spa(full_path: str):
     )
 
 
-def run_web_server(host: str = "0.0.0.0", port: int = 8080, password: Optional[str] = None) -> None:
+def run_web_server(host: Optional[str] = None, port: Optional[int] = None, password: Optional[str] = None) -> None:
     """Start the VortexL2 Web Panel server."""
     import uvicorn
     cfg = ensure_web_config(initial_password=password)
+    bind_host = (host.strip() if host else get_web_host(cfg)) or DEFAULT_WEB_HOST
+    bind_port = int(port) if port is not None else get_web_port(cfg)
     if cfg.get("probe_listener_enabled"):
         p_port = int(cfg.get("probe_port", DEFAULT_PROBE_PORT))
         p_tok = str(cfg.get("probe_token", DEFAULT_PROBE_TOKEN))
         ok, msg, _ = start_probe_server(port=p_port, token=p_tok)
         print(f"[VortexL2 Probe] {msg}" if ok else f"[VortexL2 Probe] Warning: {msg}")
-    print(f"Starting VortexL2 Web Panel v{__version__} on http://{host}:{port}")
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    print(f"Starting VortexL2 Web Panel v{__version__} on http://{bind_host}:{bind_port}")
+    uvicorn.run(app, host=bind_host, port=bind_port, log_level="info")

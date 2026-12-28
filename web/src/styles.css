@@ -853,6 +853,7 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   gap: 7px;
   height: 36px;
   padding-inline: 14px;
@@ -869,6 +870,10 @@ body {
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
   transition: transform 140ms var(--ease-out), background-color 160ms ease-out, border-color 160ms ease-out, box-shadow 180ms ease-out;
+}
+
+.btn svg {
+  flex-shrink: 0;
 }
 
 .btn::after {
@@ -1327,8 +1332,23 @@ pre.log-view {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  background: rgba(14, 11, 26, 0.95);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   box-shadow: var(--overlay-shadow);
   animation: toastSlideIn 280ms var(--ease-out);
+}
+
+.toast.pill-positive {
+  background: linear-gradient(135deg, rgba(12, 36, 32, 0.96), rgba(14, 11, 26, 0.96));
+}
+
+.toast.pill-warning {
+  background: linear-gradient(135deg, rgba(42, 30, 12, 0.96), rgba(14, 11, 26, 0.96));
+}
+
+.toast.pill-negative {
+  background: linear-gradient(135deg, rgba(44, 14, 24, 0.96), rgba(14, 11, 26, 0.96));
 }
 
 .toast::after {
