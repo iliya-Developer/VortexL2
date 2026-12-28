@@ -67,6 +67,73 @@ export interface OverviewResponse {
   };
 }
 
+export interface ProbeListenerStatus {
+  running: boolean;
+  port: number;
+  token: string;
+  raw_ip_supported: boolean;
+  tls_supported: boolean;
+  error: string | null;
+  message?: string;
+}
+
+export interface TunnelTestRow {
+  id: string;
+  engine: "l2tpv3" | "easytier";
+  protocol: string;
+  label: string;
+  status: "pass" | "blocked" | "skipped" | "untested";
+  note: string;
+  reachable: boolean;
+  sent: number;
+  received: number;
+  loss_pct: number | null;
+  avg_ms: number | null;
+  min_ms: number | null;
+  max_ms: number | null;
+  jitter_ms: number | null;
+  throughput_mbps?: number | null;
+}
+
+export interface TunnelTestReport {
+  target: string;
+  target_ip: string;
+  probe_port: number;
+  mode: "two_way" | "one_way";
+  readiness: {
+    l2tpv3_ready: boolean;
+    easytier_ready: boolean;
+    raw_ip_capable: boolean;
+  };
+  icmp: {
+    reachable: boolean;
+    sent: number;
+    received: number;
+    loss_pct: number;
+    avg_ms: number | null;
+    min_ms: number | null;
+    max_ms: number | null;
+    jitter_ms: number | null;
+  };
+  tcp_ports: { port: number; open: boolean; latency_ms: number | null }[];
+  results: TunnelTestRow[];
+  recommended: {
+    engine: "l2tpv3" | "easytier";
+    protocol: string;
+    label: string;
+    avg_ms: number | null;
+    jitter_ms: number | null;
+    loss_pct: number | null;
+    reason: string;
+    prefill: {
+      mode: "l2tpv3" | "easytier";
+      remote_ip: string;
+      encap_type: "ip" | "udp";
+      et_protocol: string;
+    } | null;
+  };
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     credentials: "include",

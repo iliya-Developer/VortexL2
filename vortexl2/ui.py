@@ -179,6 +179,7 @@ def show_main_menu() -> str:
         ("11", "DNS Manager"),
         ("12", "Web Panel (Start / Stop / Password)"),
         ("13", "View Logs"),
+        ("14", "Tunnel Tester (Probe & Benchmark)"),
         ("0", "Exit"),
     ]
 

@@ -633,3 +633,66 @@ def test_simultaneous_l2tp_and_easytier_forwards_and_apply(isolated_dirs, tmp_pa
     assert rc == 0
     mock_l2.assert_called_once()
     mock_et.assert_called_once()
+
+
+def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monkeypatch):
+    import vortexl2.tunnel_tester as tester_mod
+    from fastapi.testclient import TestClient
+
+    conf_dir, _ = isolated_dirs
+    monkeypatch.setattr(web_mod, "CONFIG_DIR", conf_dir)
+    monkeypatch.setattr(web_mod, "WEB_CONFIG_FILE", conf_dir / "web_config.yaml")
+    web_mod.ensure_web_config(initial_password="tester-pass")
+
+    srv = tester_mod.ProbeServer(host="127.0.0.1", port=0, token="tok-123", cert_dir=tmp_path)
+    ok, msg = srv.start()
+    assert ok, msg
+    try:
+        report = tester_mod.run_tunnel_test(
+            target="127.0.0.1",
+            port=srv.bound_port,
+            token="tok-123",
+            count=2,
+            timeout_sec=1.0,
+        )
+        assert report["mode"] == "two_way"
+        by_id = {r["id"]: r for r in report["results"]}
+        for key in ("l2tpv3_udp", "easytier_tcp", "easytier_udp", "easytier_ws", "easytier_wg"):
+            assert by_id[key]["status"] == "pass", f"{key} failed: {by_id[key]}"
+            assert by_id[key]["reachable"] is True
+        if srv.tls_supported:
+            assert by_id["easytier_wss"]["status"] == "pass"
+        if srv.raw_ip_supported:
+            assert by_id["l2tpv3_ip"]["status"] == "pass"
+        assert report["recommended"]["prefill"] is not None
+        assert report["recommended"]["prefill"]["remote_ip"] == "127.0.0.1"
+    finally:
+        closed_port = srv.bound_port
+        srv.stop()
+
+    # One-way fallback when no listener is running
+    fallback = tester_mod.run_tunnel_test(
+        target="127.0.0.1",
+        port=closed_port,
+        token="tok-123",
+        count=2,
+        timeout_sec=0.4,
+    )
+    assert fallback["mode"] == "one_way"
+    assert all(r["status"] == "untested" for r in fallback["results"])
+
+    # Web API endpoints for listener & test run
+    client = TestClient(web_mod.app)
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "tester-pass"}).status_code == 200
+    r_st = client.get("/api/tester/listener")
+    assert r_st.status_code == 200 and r_st.json()["running"] is False
+
+    r_start = client.post("/api/tester/listener", json={"action": "start", "port": closed_port, "token": "api-tok"})
+    assert r_start.status_code == 200 and r_start.json()["running"] is True
+    try:
+        r_run = client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 2})
+        assert r_run.status_code == 200
+        assert r_run.json()["mode"] == "two_way"
+    finally:
+        r_stop = client.post("/api/tester/listener", json={"action": "stop"})
+        assert r_stop.status_code == 200 and r_stop.json()["running"] is False

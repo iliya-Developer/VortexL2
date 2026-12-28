@@ -17,6 +17,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Radar,
   RefreshCw,
   ScrollText,
   Server,
@@ -24,16 +25,24 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { apiFetch, copyToClipboard, formatBytes, formatUptime, OverviewResponse } from "./api";
+import {
+  apiFetch,
+  copyToClipboard,
+  formatBytes,
+  formatUptime,
+  OverviewResponse,
+  ProbeListenerStatus,
+  TunnelTestReport,
+} from "./api";
 import { t } from "./i18n";
 import { installLiquidRipples } from "./motion";
 import { HudBackdrop } from "./components/HudBackdrop";
 import { LiveTopologyMap } from "./components/LiveTopologyMap";
 import { RadialGauge } from "./components/RadialGauge";
 import { ThroughputChart, TrafficPoint } from "./components/ThroughputChart";
-import { TunnelModal } from "./components/TunnelModal";
+import { TunnelModal, TunnelPrefill } from "./components/TunnelModal";
 
-type NavTab = "overview" | "tunnels" | "forwards" | "dns" | "system" | "logs";
+type NavTab = "overview" | "tunnels" | "forwards" | "dns" | "tester" | "system" | "logs";
 
 interface ToastItem {
   id: number;
@@ -65,6 +74,7 @@ export function App() {
   const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
   const [tunnelModalMode, setTunnelModalMode] = useState<"l2tpv3" | "easytier">("l2tpv3");
   const [editTunnelObj, setEditTunnelObj] = useState<Record<string, any> | null>(null);
+  const [tunnelPrefill, setTunnelPrefill] = useState<TunnelPrefill | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ name: string; mode: "l2tpv3" | "easytier" } | null>(null);
 
   // Forwards form
@@ -83,6 +93,18 @@ export function App() {
   const [etCronMin, setEtCronMin] = useState(60);
   const [dnsCronHours, setDnsCronHours] = useState(4);
   const [tcpOutput, setTcpOutput] = useState("");
+
+  // Tunnel Tester
+  const [testerTarget, setTesterTarget] = useState("");
+  const [testerPort, setTesterPort] = useState(20999);
+  const [testerToken, setTesterToken] = useState("vortex-probe");
+  const [testerCount, setTesterCount] = useState(5);
+  const [testerRunning, setTesterRunning] = useState(false);
+  const [testerReport, setTesterReport] = useState<TunnelTestReport | null>(null);
+  const [listenerStatus, setListenerStatus] = useState<ProbeListenerStatus | null>(null);
+  const [listenerPort, setListenerPort] = useState(20999);
+  const [listenerToken, setListenerToken] = useState("vortex-probe");
+  const [listenerBusy, setListenerBusy] = useState(false);
 
   // Logs & Password
   const [logService, setLogService] = useState("vortexl2-forward-daemon.service");
@@ -185,6 +207,17 @@ export function App() {
     }
   }, [logService]);
 
+  const refreshListenerStatus = useCallback(async () => {
+    try {
+      const st = await apiFetch<ProbeListenerStatus>("/api/tester/listener");
+      setListenerStatus(st);
+      if (st.port) setListenerPort(st.port);
+      if (st.token) setListenerToken(st.token);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     if (!authenticated) return;
     refreshOverview();
@@ -202,8 +235,9 @@ export function App() {
     if (!authenticated) return;
     if (tab === "tunnels" || tab === "overview") refreshTunnels();
     if (tab === "dns") refreshDns();
+    if (tab === "tester") refreshListenerStatus();
     if (tab === "logs") refreshLogs();
-  }, [authenticated, tab, refreshTunnels, refreshDns, refreshLogs]);
+  }, [authenticated, tab, refreshTunnels, refreshDns, refreshListenerStatus, refreshLogs]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -375,6 +409,57 @@ export function App() {
     }
   };
 
+  const handleToggleListener = async (action: "start" | "stop") => {
+    setListenerBusy(true);
+    try {
+      const res = await apiFetch<ProbeListenerStatus>("/api/tester/listener", {
+        method: "POST",
+        body: JSON.stringify({ action, port: Number(listenerPort), token: listenerToken }),
+      });
+      setListenerStatus(res);
+      pushToast("positive", res.message || (action === "start" ? "Probe listener enabled" : "Probe listener stopped"));
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    } finally {
+      setListenerBusy(false);
+    }
+  };
+
+  const handleRunTunnelTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!testerTarget.trim()) return;
+    setTesterRunning(true);
+    try {
+      const res = await apiFetch<TunnelTestReport>("/api/tester/run", {
+        method: "POST",
+        body: JSON.stringify({
+          target_ip: testerTarget.trim(),
+          port: Number(testerPort),
+          token: testerToken,
+          count: Number(testerCount),
+        }),
+      });
+      setTesterReport(res);
+      pushToast(
+        res.mode === "two_way" ? "positive" : "negative",
+        res.mode === "two_way"
+          ? `Two-way probe complete: ${res.recommended.label}`
+          : "One-way fallback complete (remote probe listener not detected)"
+      );
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    } finally {
+      setTesterRunning(false);
+    }
+  };
+
+  const openCreateWithPrefill = (prefill: TunnelPrefill | null, fallbackMode: "l2tpv3" | "easytier" = "easytier") => {
+    setEditTunnelObj(null);
+    setTunnelPrefill(prefill);
+    setTunnelModalMode(prefill?.mode || fallbackMode);
+    setTunnelModalOpen(true);
+  };
+
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -477,6 +562,7 @@ export function App() {
     { id: "tunnels", label: t.navTunnels, icon: <Network size={16} /> },
     { id: "forwards", label: t.navForwards, icon: <ArrowLeftRight size={16} /> },
     { id: "dns", label: t.navDns, icon: <Globe size={16} /> },
+    { id: "tester", label: t.navTester, icon: <Radar size={16} /> },
     { id: "system", label: t.navSystem, icon: <Shield size={16} /> },
     { id: "logs", label: t.navLogs, icon: <ScrollText size={16} /> },
   ];
@@ -594,6 +680,7 @@ export function App() {
             className="btn btn-primary btn-sm"
             onClick={() => {
               setEditTunnelObj(null);
+              setTunnelPrefill(null);
               setTunnelModalMode("l2tpv3");
               setTunnelModalOpen(true);
             }}
@@ -634,6 +721,7 @@ export function App() {
                     className="btn btn-primary"
                     onClick={() => {
                       setEditTunnelObj(null);
+                      setTunnelPrefill(null);
                       setTunnelModalMode("l2tpv3");
                       setTunnelModalOpen(true);
                     }}
@@ -773,6 +861,7 @@ export function App() {
                     const found = list.find((x) => x.name === tunName);
                     if (found) {
                       setEditTunnelObj(found);
+                      setTunnelPrefill(null);
                       setTunnelModalMode(tunType);
                       setTunnelModalOpen(true);
                     } else {
@@ -903,6 +992,7 @@ export function App() {
                     className="btn btn-primary"
                     onClick={() => {
                       setEditTunnelObj(null);
+                      setTunnelPrefill(null);
                       setTunnelModalMode(tunnelFilter === "easytier" ? "easytier" : "l2tpv3");
                       setTunnelModalOpen(true);
                     }}
@@ -1034,6 +1124,7 @@ export function App() {
                           className="btn btn-sm"
                           onClick={() => {
                             setEditTunnelObj(tun);
+                            setTunnelPrefill(null);
                             setTunnelModalMode(ttype);
                             setTunnelModalOpen(true);
                           }}
@@ -1346,6 +1437,256 @@ export function App() {
             </>
           )}
 
+          {/* TUNNEL TESTER TAB */}
+          {tab === "tester" && (
+            <>
+              <div className="page-header">
+                <div>
+                  <div className="page-title-row">
+                    <span className="page-marker" aria-hidden="true" />
+                    <h1 className="page-title">{t.testerTitle}</h1>
+                  </div>
+                  <p className="page-subtitle">
+                    Probe L2TPv3 (IP Proto 115 &amp; UDP) and EasyTier (TCP, UDP, WS, WSS, WG) against a remote server
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-2 grid-start">
+                <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Radar size={17} />
+                    <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Test Remote Server</h2>
+                  </div>
+                  <form onSubmit={handleRunTunnelTest} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div className="field">
+                      <label className="field-label">Remote Server IP or Hostname</label>
+                      <input
+                        className="input mono"
+                        value={testerTarget}
+                        onChange={(e) => setTesterTarget(e.target.value)}
+                        placeholder="5.6.7.8"
+                        required
+                      />
+                    </div>
+                    <div className="grid grid-3">
+                      <div className="field">
+                        <label className="field-label">Probe Port</label>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={testerPort}
+                          onChange={(e) => setTesterPort(Number(e.target.value))}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">Probe Token</label>
+                        <input
+                          className="input mono"
+                          value={testerToken}
+                          onChange={(e) => setTesterToken(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">Packets</label>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={2}
+                          max={15}
+                          value={testerCount}
+                          onChange={(e) => setTesterCount(Number(e.target.value))}
+                        />
+                      </div>
+                    </div>
+                    <button type="submit" className="btn btn-primary" style={{ alignSelf: "flex-start" }} disabled={testerRunning}>
+                      <Radar size={15} />
+                      <span>{testerRunning ? t.runningTest : t.runTest}</span>
+                    </button>
+                  </form>
+                </section>
+
+                <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Server size={17} />
+                      <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.probeListenerTitle}</h2>
+                    </div>
+                    <span className={`pill ${listenerStatus?.running ? "pill-positive" : "pill-neutral"}`}>
+                      <span className="dot" />
+                      {listenerStatus?.running ? `Listening :${listenerStatus.port}` : "Stopped"}
+                    </span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
+                    Enable this on the remote server so two-way probes can verify L2TPv3 IP-115, UDP, TCP, WS, WSS, and WG directly.
+                  </p>
+                  <div className="grid grid-2">
+                    <div className="field">
+                      <label className="field-label">Listen Port (TCP + UDP)</label>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={listenerPort}
+                        disabled={Boolean(listenerStatus?.running)}
+                        onChange={(e) => setListenerPort(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="field-label">Shared Token</label>
+                      <input
+                        className="input mono"
+                        value={listenerToken}
+                        disabled={Boolean(listenerStatus?.running)}
+                        onChange={(e) => setListenerToken(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    {!listenerStatus?.running ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={listenerBusy}
+                        onClick={() => handleToggleListener("start")}
+                      >
+                        <Play size={14} />
+                        <span>{t.startListener}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={listenerBusy}
+                        onClick={() => handleToggleListener("stop")}
+                      >
+                        <Pause size={14} />
+                        <span>{t.stopListener}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => handleCopy(`sudo vortexl2 probe-listen --port ${listenerPort} --token ${listenerToken}`)}
+                    >
+                      {copiedCmd === `sudo vortexl2 probe-listen --port ${listenerPort} --token ${listenerToken}` ? (
+                        <Check size={13} />
+                      ) : (
+                        <Copy size={13} />
+                      )}
+                      <span>Copy CLI Listener</span>
+                    </button>
+                  </div>
+                </section>
+              </div>
+
+              {testerReport && (
+                <>
+                  <section className="glass-card mode-pane-enter" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div className="page-header">
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span className={`pill ${testerReport.mode === "two_way" ? "pill-positive" : "pill-warning"}`}>
+                            {testerReport.mode === "two_way" ? "TWO-WAY FULL PROBE" : "ONE-WAY FALLBACK"}
+                          </span>
+                          <span className={`pill ${testerReport.readiness.l2tpv3_ready ? "pill-udp" : "pill-neutral"}`}>
+                            L2TPv3 Kernel: {testerReport.readiness.l2tpv3_ready ? "Ready" : "Missing"}
+                          </span>
+                          <span className={`pill ${testerReport.readiness.easytier_ready ? "pill-accent" : "pill-neutral"}`}>
+                            EasyTier Bin: {testerReport.readiness.easytier_ready ? "Ready" : "Missing"}
+                          </span>
+                          <span className={`pill ${testerReport.icmp.reachable ? "pill-positive" : "pill-negative"} mono`}>
+                            ICMP: {testerReport.icmp.reachable ? `${testerReport.icmp.avg_ms} ms (${testerReport.icmp.loss_pct}% loss)` : "Blocked"}
+                          </span>
+                        </div>
+                        <h2 style={{ margin: "6px 0 0", fontSize: 17, fontWeight: 700 }}>
+                          Recommended: {testerReport.recommended.label}
+                        </h2>
+                        <p style={{ margin: 0, fontSize: 13, color: "var(--ink-secondary)" }}>
+                          {testerReport.recommended.reason}
+                        </p>
+                      </div>
+                      {testerReport.recommended.prefill && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => openCreateWithPrefill(testerReport.recommended.prefill)}
+                        >
+                          <Plus size={15} />
+                          <span>{t.createRecommended}</span>
+                        </button>
+                      )}
+                    </div>
+                  </section>
+
+                  <section className="glass-card mode-pane-enter">
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Tunnel / Transport</th>
+                            <th>{t.colStatus}</th>
+                            <th className="num-col">Loss</th>
+                            <th className="num-col">Avg Ping</th>
+                            <th className="num-col">Jitter</th>
+                            <th>Notes</th>
+                            <th className="num-col">{t.colActions}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {testerReport.results.map((row) => {
+                            const pillCls =
+                              row.status === "pass"
+                                ? "pill-positive"
+                                : row.status === "blocked"
+                                ? "pill-negative"
+                                : row.status === "skipped"
+                                ? "pill-warning"
+                                : "pill-neutral";
+                            return (
+                              <tr key={row.id}>
+                                <td style={{ fontWeight: 600 }}>{row.label}</td>
+                                <td>
+                                  <span className={`pill ${pillCls}`}>
+                                    <span className="dot" />
+                                    {row.status.toUpperCase()}
+                                  </span>
+                                </td>
+                                <td className="num-col num">{row.loss_pct !== null ? `${row.loss_pct}%` : "-"}</td>
+                                <td className="num-col num">{row.avg_ms !== null ? `${row.avg_ms} ms` : "-"}</td>
+                                <td className="num-col num">{row.jitter_ms !== null ? `${row.jitter_ms} ms` : "-"}</td>
+                                <td style={{ color: "var(--ink-muted)", fontSize: 12.5 }}>{row.note}</td>
+                                <td className="num-col">
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() =>
+                                      openCreateWithPrefill({
+                                        mode: row.engine,
+                                        remote_ip: testerReport.target_ip,
+                                        encap_type: row.engine === "l2tpv3" && row.protocol === "udp" ? "udp" : "ip",
+                                        et_protocol: row.engine === "easytier" ? row.protocol : "wss",
+                                      })
+                                    }
+                                  >
+                                    Use
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                </>
+              )}
+            </>
+          )}
+
           {/* SYSTEM, WATCHDOG & CRON TAB */}
           {tab === "system" && (
             <>
@@ -1521,6 +1862,8 @@ export function App() {
                   {[
                     "sudo vortexl2 status --json",
                     "sudo vortexl2 list --json",
+                    "sudo vortexl2 test 1.2.3.4",
+                    "sudo vortexl2 probe-listen --port 20999",
                     "sudo vortexl2 restart all",
                     "sudo vortexl2 monitor",
                     "sudo vortexl2 web --port 8080",
@@ -1559,7 +1902,11 @@ export function App() {
         open={tunnelModalOpen}
         mode={tunnelModalMode}
         editTunnel={editTunnelObj}
-        onClose={() => setTunnelModalOpen(false)}
+        prefill={tunnelPrefill}
+        onClose={() => {
+          setTunnelModalOpen(false);
+          setTunnelPrefill(null);
+        }}
         onSaved={(msg) => {
           pushToast("positive", msg);
           refreshOverview();

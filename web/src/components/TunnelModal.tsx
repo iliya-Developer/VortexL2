@@ -3,10 +3,18 @@ import { AlertTriangle, ChevronDown, Eye, EyeOff, SlidersHorizontal, X } from "l
 import { apiFetch } from "../api";
 import { t } from "../i18n";
 
+export interface TunnelPrefill {
+  mode: "l2tpv3" | "easytier";
+  remote_ip: string;
+  encap_type?: "ip" | "udp";
+  et_protocol?: string;
+}
+
 interface Props {
   open: boolean;
   mode: "l2tpv3" | "easytier";
   editTunnel: Record<string, any> | null;
+  prefill?: TunnelPrefill | null;
   onClose: () => void;
   onSaved: (msg: string) => void;
   onError: (msg: string) => void;
@@ -16,6 +24,7 @@ export const TunnelModal: React.FC<Props> = ({
   open,
   mode,
   editTunnel,
+  prefill,
   onClose,
   onSaved,
   onError,
@@ -101,19 +110,23 @@ export const TunnelModal: React.FC<Props> = ({
     }
 
     setAdvancedOpen(true);
-    loadDefaults(side, mode);
-  }, [open, editTunnel, mode]);
+    loadDefaults(side, mode, prefill || undefined);
+  }, [open, editTunnel, mode, prefill]);
 
-  const loadDefaults = async (targetSide: "IRAN" | "KHAREJ", targetMode: "l2tpv3" | "easytier" = activeMode) => {
+  const loadDefaults = async (
+    targetSide: "IRAN" | "KHAREJ",
+    targetMode: "l2tpv3" | "easytier" = activeMode,
+    override?: TunnelPrefill
+  ) => {
     try {
       const d = await apiFetch<Record<string, any>>(`/api/network/defaults?side=${targetSide}&mode=${targetMode}`);
       setName(d.suggested_name || "tunnel1");
       if (targetMode === "l2tpv3") {
         setLocalIp(d.local_ip || "");
-        setRemoteIp("");
+        setRemoteIp(override?.remote_ip || "");
         setInterfaceIp(d.interface_ip || "10.30.30.1/30");
         setRemoteForwardIp(d.remote_forward_ip || "10.30.30.2");
-        setEncapType("ip");
+        setEncapType(override?.encap_type === "udp" ? "udp" : "ip");
         setUdpPort(55555);
         setTunnelId(Number(d.tunnel_id || 1000));
         setPeerTunnelId(Number(d.peer_tunnel_id || 2000));
@@ -121,10 +134,10 @@ export const TunnelModal: React.FC<Props> = ({
         setPeerSessionId(Number(d.peer_session_id || 20));
       } else {
         setLocalIp(d.local_ip || "10.155.155.1");
-        setRemoteIp("");
+        setRemoteIp(override?.remote_ip || "");
         setRemoteForwardIp(d.remote_forward_ip || "10.155.155.2");
         setEtPort(Number(d.port || 2070));
-        setEtProtocol(d.protocol || "tcp");
+        setEtProtocol(override?.et_protocol || d.protocol || "tcp");
         setEtSecret(d.network_secret || "vortexl2");
         setEtHostname(d.hostname || "tunnel1-iran");
         setEtDisableEnc(false);

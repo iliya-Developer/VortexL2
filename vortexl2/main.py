@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
@@ -1133,6 +1134,8 @@ def main_menu():
                 handle_web_panel_menu()
             elif choice == "13":
                 handle_logs()
+            elif choice == "14":
+                handle_tunnel_tester_menu()
             else:
                 ui.show_warning("Invalid option")
                 ui.wait_for_enter()
@@ -1140,6 +1143,171 @@ def main_menu():
             continue
         except Exception as e:
             ui.show_error(f"Error: {e}")
+            ui.wait_for_enter()
+
+
+def _render_tunnel_test_report(report: dict) -> None:
+    """Render a Rich comparison table and recommendation for tunnel test results."""
+    from rich.table import Table
+    from rich.panel import Panel
+    from rich import box
+
+    mode_label = "[green]TWO-WAY FULL PROBE[/]" if report["mode"] == "two_way" else "[yellow]ONE-WAY FALLBACK[/]"
+    icmp = report.get("icmp", {})
+    icmp_str = (
+        f"[green]{icmp['avg_ms']} ms[/] (loss {icmp['loss_pct']}%)"
+        if icmp.get("reachable")
+        else "[red]Blocked / Timeout[/]"
+    )
+    rd = report.get("readiness", {})
+    l2_rd = "[green]Ready[/]" if rd.get("l2tpv3_ready") else "[yellow]Missing[/]"
+    et_rd = "[green]Ready[/]" if rd.get("easytier_ready") else "[yellow]Missing[/]"
+
+    ui.console.print(
+        f"\n[bold]Target:[/] [cyan]{report['target_ip']}[/]  |  "
+        f"[bold]Mode:[/] {mode_label}  |  "
+        f"[bold]ICMP:[/] {icmp_str}  |  "
+        f"[bold]Local:[/] L2TPv3 {l2_rd}, EasyTier {et_rd}\n"
+    )
+
+    table = Table(title="Tunnel & Transport Compatibility", box=box.ROUNDED)
+    table.add_column("Tunnel / Transport", style="white")
+    table.add_column("Status", style="white")
+    table.add_column("Loss", justify="right")
+    table.add_column("Avg Ping", justify="right")
+    table.add_column("Jitter", justify="right")
+    table.add_column("Notes", style="dim")
+
+    for row in report.get("results", []):
+        st = row.get("status", "untested")
+        if st == "pass":
+            st_str = "[bold green]PASS[/]"
+        elif st == "blocked":
+            st_str = "[bold red]BLOCKED[/]"
+        elif st == "skipped":
+            st_str = "[yellow]SKIPPED[/]"
+        else:
+            st_str = "[dim]UNTESTED[/]"
+
+        loss_str = f"{row['loss_pct']}%" if row.get("loss_pct") is not None else "-"
+        avg_str = f"{row['avg_ms']} ms" if row.get("avg_ms") is not None else "-"
+        jit_str = f"{row['jitter_ms']} ms" if row.get("jitter_ms") is not None else "-"
+        table.add_row(row["label"], st_str, loss_str, avg_str, jit_str, row.get("note", ""))
+
+    ui.console.print(table)
+
+    if report.get("tcp_ports"):
+        ports_summary = ", ".join(
+            f":{p['port']} {'[green]open[/]' if p['open'] else '[red]closed[/]'}"
+            + (f" ({p['latency_ms']}ms)" if p.get("latency_ms") is not None else "")
+            for p in report["tcp_ports"]
+        )
+        ui.console.print(f"\n[bold]TCP Port Checks:[/] {ports_summary}")
+
+    rec = report.get("recommended", {})
+    ui.console.print(
+        Panel(
+            f"[bold green]{rec.get('label', '-')}[/]\n[white]{rec.get('reason', '')}[/]",
+            title="[bold cyan]Recommended Tunnel[/]",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+
+
+def cmd_test(target: str, port: int = 20999, token: str = "vortex-probe", count: int = 5, as_json: bool = False) -> int:
+    """Non-interactive CLI: test remote server IP across L2TPv3 & EasyTier transports."""
+    import json
+    from vortexl2.tunnel_tester import run_tunnel_test
+
+    if not target or target == "all":
+        print("Usage: sudo vortexl2 test <REMOTE_IP> [--port 20999] [--token vortex-probe] [--count 5] [--json]")
+        return 1
+
+    try:
+        report = run_tunnel_test(target=target, port=port, token=token, count=count)
+    except ValueError as exc:
+        if as_json:
+            print(json.dumps({"error": str(exc)}))
+        else:
+            ui.show_error(str(exc))
+        return 1
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    _render_tunnel_test_report(report)
+    return 0
+
+
+def cmd_probe_listen(port: int = 20999, token: str = "vortex-probe") -> int:
+    """Non-interactive CLI: run two-way probe listener in foreground."""
+    from vortexl2.tunnel_tester import ProbeServer
+
+    srv = ProbeServer(port=port, token=token)
+    ok, msg = srv.start()
+    if not ok:
+        ui.show_error(msg)
+        return 1
+
+    ui.show_success(msg)
+    ui.console.print(f"[dim]Token: {token} | Press Ctrl+C to stop[/]")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        srv.stop()
+        ui.console.print("\n[yellow]Probe listener stopped.[/]")
+    return 0
+
+
+def handle_tunnel_tester_menu():
+    """Interactive TUI menu for testing remote server compatibility & running probe listener."""
+    from vortexl2.tunnel_tester import DEFAULT_PROBE_PORT, DEFAULT_PROBE_TOKEN, run_tunnel_test
+
+    while True:
+        ui.show_banner()
+        ui.console.print("[bold white]Tunnel Tester (Probe & Benchmark)[/]\n")
+        ui.console.print("  [bold cyan][1][/] Test Remote Server IP (Find Best Tunnel)")
+        ui.console.print("  [bold cyan][2][/] Start Probe Listener on This Server (Foreground)")
+        ui.console.print("  [bold cyan][0][/] Back")
+
+        choice = ui.Prompt.ask("\n[bold cyan]Select option[/]", default="0")
+        if choice == "0":
+            break
+        elif choice == "1":
+            target = ui.Prompt.ask("[bold cyan]Remote Server IP or Hostname[/]")
+            if not target.strip():
+                continue
+            port_str = ui.Prompt.ask("[bold cyan]Probe Port[/]", default=str(DEFAULT_PROBE_PORT))
+            token = ui.Prompt.ask("[bold cyan]Probe Token[/]", default=DEFAULT_PROBE_TOKEN)
+            try:
+                port = int(port_str)
+            except ValueError:
+                ui.show_error("Invalid port number")
+                ui.wait_for_enter()
+                continue
+            ui.show_info(f"Probing {target.strip()} across L2TPv3 & EasyTier transports...")
+            try:
+                report = run_tunnel_test(target=target.strip(), port=port, token=token.strip())
+                _render_tunnel_test_report(report)
+            except Exception as exc:
+                ui.show_error(str(exc))
+            ui.wait_for_enter()
+        elif choice == "2":
+            port_str = ui.Prompt.ask("[bold cyan]Listen Port[/]", default=str(DEFAULT_PROBE_PORT))
+            token = ui.Prompt.ask("[bold cyan]Probe Token[/]", default=DEFAULT_PROBE_TOKEN)
+            try:
+                port = int(port_str)
+            except ValueError:
+                ui.show_error("Invalid port number")
+                ui.wait_for_enter()
+                continue
+            cmd_probe_listen(port=port, token=token.strip())
+            ui.wait_for_enter()
+        else:
+            ui.show_warning("Invalid option")
             ui.wait_for_enter()
 
 
@@ -1390,11 +1558,15 @@ Commands:
   status [--json]     Show full tunnel, forward, and service status
   restart [target]    Restart a tunnel by name, 'all', or 'forwards'
   monitor             Open real-time traffic & ping monitor
+  test <ip>           Test remote server across L2TPv3 & EasyTier transports
+  probe-listen        Run two-way probe listener on this server
   web                 Start the Liquid Glass Web Control Panel
 
 Examples:
   sudo vortexl2
   sudo vortexl2 web --port 8080
+  sudo vortexl2 test 1.2.3.4
+  sudo vortexl2 probe-listen --port 20999
   sudo vortexl2 status --json
   sudo vortexl2 list --json
   sudo vortexl2 restart tunnel1
@@ -1405,19 +1577,19 @@ Examples:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["apply", "list", "status", "restart", "monitor", "web"],
+        choices=["apply", "list", "status", "restart", "monitor", "web", "test", "probe-listen"],
         help="Command to run",
     )
     parser.add_argument(
         "target",
         nargs="?",
         default="all",
-        help="Target tunnel name, 'all', or 'forwards' (for restart)",
+        help="Target tunnel name / 'all' / 'forwards' (restart) or remote IP (test)",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Output JSON (for list and status commands)",
+        help="Output JSON (for list, status, and test commands)",
     )
     parser.add_argument(
         "--host",
@@ -1427,8 +1599,19 @@ Examples:
     parser.add_argument(
         "--port",
         type=int,
-        default=8080,
-        help="Bind port for web panel (default: 8080)",
+        default=None,
+        help="Port (default: 8080 for web, 20999 for test/probe-listen)",
+    )
+    parser.add_argument(
+        "--token",
+        default="vortex-probe",
+        help="Shared probe token for test/probe-listen (default: vortex-probe)",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=5,
+        help="Probe packet count per transport (default: 5)",
     )
     parser.add_argument(
         "--password",
@@ -1456,10 +1639,22 @@ Examples:
     elif args.command == "monitor":
         check_root()
         handle_live_monitor()
+    elif args.command == "test":
+        check_root()
+        sys.exit(cmd_test(
+            target=args.target,
+            port=args.port or 20999,
+            token=args.token,
+            count=args.count,
+            as_json=args.json,
+        ))
+    elif args.command == "probe-listen":
+        check_root()
+        sys.exit(cmd_probe_listen(port=args.port or 20999, token=args.token))
     elif args.command == "web":
         check_root()
         from vortexl2.web_server import run_web_server
-        run_web_server(host=args.host, port=args.port, password=args.password)
+        run_web_server(host=args.host, port=args.port or 8080, password=args.password)
     else:
         main_menu()
 

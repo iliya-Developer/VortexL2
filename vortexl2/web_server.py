@@ -69,6 +69,14 @@ from vortexl2.live_monitor import collect_live_snapshot
 from vortexl2.network_check import check_subnet_conflict, suggest_free_subnets
 from vortexl2.tcp_optimizer import setup_tcp_optimization
 from vortexl2.tunnel import TunnelManager
+from vortexl2.tunnel_tester import (
+    DEFAULT_PROBE_PORT,
+    DEFAULT_PROBE_TOKEN,
+    get_probe_server_status,
+    run_tunnel_test,
+    start_probe_server,
+    stop_probe_server,
+)
 from vortexl2.ui import get_local_ip, is_valid_ip, is_valid_ip_or_cidr
 
 WEB_CONFIG_FILE = CONFIG_DIR / "web_config.yaml"
@@ -262,6 +270,19 @@ class CronRequest(BaseModel):
 
 class WatchdogActionRequest(BaseModel):
     action: str  # "start" | "stop" | "restart"
+
+
+class ProbeListenerRequest(BaseModel):
+    action: str  # "start" | "stop"
+    port: int = Field(default=DEFAULT_PROBE_PORT, ge=1, le=65535)
+    token: str = DEFAULT_PROBE_TOKEN
+
+
+class TunnelTestRequest(BaseModel):
+    target_ip: str
+    port: int = Field(default=DEFAULT_PROBE_PORT, ge=1, le=65535)
+    token: str = DEFAULT_PROBE_TOKEN
+    count: int = Field(default=5, ge=2, le=15)
 
 
 # ============================================
@@ -1089,6 +1110,59 @@ async def api_tcp_optimize(user: str = Depends(require_auth)):
     return await asyncio.to_thread(_opt)
 
 
+@app.get("/api/tester/listener")
+async def api_tester_listener_status(user: str = Depends(require_auth)):
+    cfg = ensure_web_config()
+    st = get_probe_server_status()
+    if not st["running"]:
+        st["port"] = int(cfg.get("probe_port", DEFAULT_PROBE_PORT))
+        st["token"] = str(cfg.get("probe_token", DEFAULT_PROBE_TOKEN))
+    return st
+
+
+@app.post("/api/tester/listener")
+async def api_tester_listener_action(body: ProbeListenerRequest, user: str = Depends(require_auth)):
+    if body.action not in ("start", "stop"):
+        raise HTTPException(status_code=400, detail="Invalid action")
+
+    def _act():
+        cfg = ensure_web_config()
+        if body.action == "start":
+            token = (body.token or DEFAULT_PROBE_TOKEN).strip() or DEFAULT_PROBE_TOKEN
+            ok, msg, st = start_probe_server(port=body.port, token=token)
+            if not ok:
+                raise HTTPException(status_code=400, detail=msg)
+            cfg["probe_listener_enabled"] = True
+            cfg["probe_port"] = int(st["port"])
+            cfg["probe_token"] = token
+            WEB_CONFIG_FILE.write_text(yaml.safe_dump(cfg, default_flow_style=False))
+            os.chmod(WEB_CONFIG_FILE, 0o600)
+            return {"ok": True, "message": msg, **st}
+        st = stop_probe_server()
+        cfg["probe_listener_enabled"] = False
+        WEB_CONFIG_FILE.write_text(yaml.safe_dump(cfg, default_flow_style=False))
+        os.chmod(WEB_CONFIG_FILE, 0o600)
+        return {"ok": True, "message": "Probe listener stopped", **st}
+
+    return await asyncio.to_thread(_act)
+
+
+@app.post("/api/tester/run")
+async def api_tester_run(body: TunnelTestRequest, user: str = Depends(require_auth)):
+    def _run():
+        try:
+            return run_tunnel_test(
+                target=body.target_ip,
+                port=body.port,
+                token=body.token,
+                count=body.count,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    return await asyncio.to_thread(_run)
+
+
 @app.get("/api/logs")
 async def api_logs(service: str = "vortexl2-forward-daemon.service", lines: int = 60, user: str = Depends(require_auth)):
     allowed_prefixes = ("vortexl2-", "haproxy")
@@ -1154,6 +1228,11 @@ async def serve_spa(full_path: str):
 def run_web_server(host: str = "0.0.0.0", port: int = 8080, password: Optional[str] = None) -> None:
     """Start the VortexL2 Web Panel server."""
     import uvicorn
-    ensure_web_config(initial_password=password)
+    cfg = ensure_web_config(initial_password=password)
+    if cfg.get("probe_listener_enabled"):
+        p_port = int(cfg.get("probe_port", DEFAULT_PROBE_PORT))
+        p_tok = str(cfg.get("probe_token", DEFAULT_PROBE_TOKEN))
+        ok, msg, _ = start_probe_server(port=p_port, token=p_tok)
+        print(f"[VortexL2 Probe] {msg}" if ok else f"[VortexL2 Probe] Warning: {msg}")
     print(f"Starting VortexL2 Web Panel v{__version__} on http://{host}:{port}")
     uvicorn.run(app, host=host, port=port, log_level="info")
