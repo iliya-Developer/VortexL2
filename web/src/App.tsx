@@ -99,6 +99,7 @@ export function App() {
   const [testerPort, setTesterPort] = useState(20999);
   const [testerToken, setTesterToken] = useState("vortex-probe");
   const [testerCount, setTesterCount] = useState(5);
+  const [testerSpeedTest, setTesterSpeedTest] = useState(true);
   const [testerRunning, setTesterRunning] = useState(false);
   const [testerReport, setTesterReport] = useState<TunnelTestReport | null>(null);
   const [listenerStatus, setListenerStatus] = useState<ProbeListenerStatus | null>(null);
@@ -462,6 +463,7 @@ export function App() {
           port: Number(testerPort),
           token: testerToken,
           count: pktCount,
+          speed_test: testerSpeedTest,
         }),
       });
       setTesterReport(res);
@@ -1579,6 +1581,25 @@ export function App() {
                         />
                       </div>
                     </div>
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 8,
+                        fontSize: 12.5,
+                        color: "var(--ink-secondary)",
+                        cursor: "pointer",
+                        userSelect: "none",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={testerSpeedTest}
+                        onChange={(e) => setTesterSpeedTest(e.target.checked)}
+                        style={{ accentColor: "var(--accent)", width: 15, height: 15 }}
+                      />
+                      <span>Run Bandwidth Speed Test (↓ RX / ↑ TX Mbps on passing transports)</span>
+                    </label>
                     <button type="submit" className="btn btn-primary" style={{ alignSelf: "flex-start" }} disabled={testerRunning}>
                       <Radar size={15} />
                       <span>{testerRunning ? t.runningTest : t.runTest}</span>
@@ -1684,6 +1705,11 @@ export function App() {
                           <span className={`pill ${testerReport.icmp.reachable ? "pill-positive" : "pill-negative"} mono`}>
                             ICMP: {testerReport.icmp.reachable ? `${testerReport.icmp.avg_ms} ms (${testerReport.icmp.loss_pct}% loss)` : "Blocked"}
                           </span>
+                          {(testerReport.recommended.rx_mbps != null || testerReport.recommended.tx_mbps != null) && (
+                            <span className="pill pill-accent mono">
+                              Speed: ↓ {testerReport.recommended.rx_mbps ?? "-"} / ↑ {testerReport.recommended.tx_mbps ?? "-"} Mbps
+                            </span>
+                          )}
                         </div>
                         <h2 style={{ margin: "6px 0 0", fontSize: 17, fontWeight: 700 }}>
                           Recommended: {testerReport.recommended.label}
@@ -1727,6 +1753,7 @@ export function App() {
                             <th className="num-col">Loss</th>
                             <th className="num-col">Avg Ping</th>
                             <th className="num-col">Jitter</th>
+                            <th className="num-col">Speed (↓ / ↑)</th>
                             <th>Notes</th>
                             <th className="num-col">{t.colActions}</th>
                           </tr>
@@ -1741,6 +1768,12 @@ export function App() {
                                 : row.status === "skipped"
                                 ? "pill-warning"
                                 : "pill-neutral";
+                            const speedText =
+                              row.rx_mbps != null || row.tx_mbps != null
+                                ? `↓ ${row.rx_mbps ?? "-"} / ↑ ${row.tx_mbps ?? "-"} Mbps`
+                                : row.throughput_mbps != null
+                                ? `~${row.throughput_mbps} Mbps`
+                                : "-";
                             return (
                               <tr key={row.id}>
                                 <td style={{ fontWeight: 600 }}>{row.label}</td>
@@ -1753,6 +1786,9 @@ export function App() {
                                 <td className="num-col num">{row.loss_pct !== null ? `${row.loss_pct}%` : "-"}</td>
                                 <td className="num-col num">{row.avg_ms !== null ? `${row.avg_ms} ms` : "-"}</td>
                                 <td className="num-col num">{row.jitter_ms !== null ? `${row.jitter_ms} ms` : "-"}</td>
+                                <td className="num-col num" style={{ color: speedText !== "-" ? "var(--accent-bright)" : "var(--ink-muted)" }}>
+                                  {speedText}
+                                </td>
                                 <td style={{ color: "var(--ink-muted)", fontSize: 12.5 }}>{row.note}</td>
                                 <td className="num-col">
                                   <button

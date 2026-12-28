@@ -448,6 +448,7 @@ class TunnelTestRequest(BaseModel):
     port: int = Field(default=DEFAULT_PROBE_PORT, ge=1, le=65535)
     token: str = DEFAULT_PROBE_TOKEN
     count: int = Field(default=5, ge=2, le=1000)
+    speed_test: bool = True
 
 
 class WebPortRequest(BaseModel):
@@ -1350,6 +1351,7 @@ async def api_tester_run(body: TunnelTestRequest, user: str = Depends(require_au
                 port=body.port,
                 token=body.token,
                 count=body.count,
+                speed_test=body.speed_test,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))

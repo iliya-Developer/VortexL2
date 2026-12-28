@@ -1176,6 +1176,7 @@ def _render_tunnel_test_report(report: dict) -> None:
     table.add_column("Loss", justify="right")
     table.add_column("Avg Ping", justify="right")
     table.add_column("Jitter", justify="right")
+    table.add_column("Speed (↓ / ↑)", justify="right")
     table.add_column("Notes", style="dim")
 
     for row in report.get("results", []):
@@ -1192,7 +1193,17 @@ def _render_tunnel_test_report(report: dict) -> None:
         loss_str = f"{row['loss_pct']}%" if row.get("loss_pct") is not None else "-"
         avg_str = f"{row['avg_ms']} ms" if row.get("avg_ms") is not None else "-"
         jit_str = f"{row['jitter_ms']} ms" if row.get("jitter_ms") is not None else "-"
-        table.add_row(row["label"], st_str, loss_str, avg_str, jit_str, row.get("note", ""))
+        rx_v = row.get("rx_mbps")
+        tx_v = row.get("tx_mbps")
+        if rx_v is not None or tx_v is not None:
+            rx_s = f"{rx_v}" if rx_v is not None else "-"
+            tx_s = f"{tx_v}" if tx_v is not None else "-"
+            spd_str = f"[cyan]↓ {rx_s} / ↑ {tx_s} Mbps[/]"
+        elif row.get("throughput_mbps") is not None:
+            spd_str = f"[cyan]~{row['throughput_mbps']} Mbps[/]"
+        else:
+            spd_str = "-"
+        table.add_row(row["label"], st_str, loss_str, avg_str, jit_str, spd_str, row.get("note", ""))
 
     ui.console.print(table)
 
@@ -1215,17 +1226,24 @@ def _render_tunnel_test_report(report: dict) -> None:
     )
 
 
-def cmd_test(target: str, port: int = 20999, token: str = "vortex-probe", count: int = 5, as_json: bool = False) -> int:
+def cmd_test(
+    target: str,
+    port: int = 20999,
+    token: str = "vortex-probe",
+    count: int = 5,
+    as_json: bool = False,
+    speed_test: bool = True,
+) -> int:
     """Non-interactive CLI: test remote server IP across L2TPv3 & EasyTier transports."""
     import json
     from vortexl2.tunnel_tester import run_tunnel_test
 
     if not target or target == "all":
-        print("Usage: sudo vortexl2 test <REMOTE_IP> [--port 20999] [--token vortex-probe] [--count 5] [--json]")
+        print("Usage: sudo vortexl2 test <REMOTE_IP> [--port 20999] [--token <TOKEN>] [--count 5] [--no-speed] [--json]")
         return 1
 
     try:
-        report = run_tunnel_test(target=target, port=port, token=token, count=count)
+        report = run_tunnel_test(target=target, port=port, token=token, count=count, speed_test=speed_test)
     except ValueError as exc:
         if as_json:
             print(json.dumps({"error": str(exc)}))
@@ -1283,6 +1301,7 @@ def handle_tunnel_tester_menu():
             port_str = ui.Prompt.ask("[bold cyan]Probe Port[/]", default=str(DEFAULT_PROBE_PORT))
             token = ui.Prompt.ask("[bold cyan]Probe Token[/]", default=DEFAULT_PROBE_TOKEN)
             count_str = ui.Prompt.ask("[bold cyan]Packets per transport (2-1000)[/]", default="5")
+            run_speed = ui.Confirm.ask("[bold cyan]Run bandwidth speed test on passing transports?[/]", default=True)
             try:
                 port = int(port_str)
                 count = max(2, min(1000, int(count_str)))
@@ -1292,7 +1311,13 @@ def handle_tunnel_tester_menu():
                 continue
             ui.show_info(f"Probing {target.strip()} ({count} packets/transport) across L2TPv3 & EasyTier...")
             try:
-                report = run_tunnel_test(target=target.strip(), port=port, token=token.strip(), count=count)
+                report = run_tunnel_test(
+                    target=target.strip(),
+                    port=port,
+                    token=token.strip(),
+                    count=count,
+                    speed_test=run_speed,
+                )
                 _render_tunnel_test_report(report)
             except Exception as exc:
                 ui.show_error(str(exc))
@@ -1678,6 +1703,11 @@ Examples:
         help="Probe packet count per transport (default: 5, range: 2-1000)",
     )
     parser.add_argument(
+        "--no-speed",
+        action="store_true",
+        help="Skip bandwidth speed test on passing transports",
+    )
+    parser.add_argument(
         "--password",
         default=None,
         help="Set initial/reset admin password for web panel",
@@ -1711,6 +1741,7 @@ Examples:
             token=args.token,
             count=args.count,
             as_json=args.json,
+            speed_test=not args.no_speed,
         ))
     elif args.command == "probe-listen":
         check_root()

@@ -94,6 +94,8 @@ export interface TunnelTestRow {
   min_ms: number | null;
   max_ms: number | null;
   jitter_ms: number | null;
+  tx_mbps?: number | null;
+  rx_mbps?: number | null;
   throughput_mbps?: number | null;
 }
 
@@ -127,6 +129,9 @@ export interface TunnelTestReport {
     avg_ms: number | null;
     jitter_ms: number | null;
     loss_pct: number | null;
+    tx_mbps?: number | null;
+    rx_mbps?: number | null;
+    throughput_mbps?: number | null;
     reason: string;
     prefill: {
       mode: "l2tpv3" | "easytier";

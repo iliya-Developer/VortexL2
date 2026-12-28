@@ -11,13 +11,13 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.6.1
+                                    v4.7.0
 ```
 
 ## ✨ Features
 
 - 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Cross-OS responsive web UI with fluid sliding drawers/tabs, real-time throughput chart, live topology map, simultaneous L2TPv3 + EasyTier management, Tunnel Compatibility Tester, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
-- 🧪 **Two-Way Tunnel Compatibility Tester (`vortexl2 test` / `probe-listen`)**: Probe a remote server IP across **L2TPv3 (IP Proto 115 & UDP)** and **EasyTier (`tcp`/`udp`/`ws`/`wss`/`wg`)** with latency, jitter, packet loss, automatic best-tunnel recommendation, and 1-click prefilled tunnel creation (plus one-way ICMP/TCP fallback when no listener is active)
+- 🧪 **Two-Way Tunnel Compatibility & Speed Tester (`vortexl2 test` / `probe-listen`)**: Probe a remote server IP across **L2TPv3 (IP Proto 115 & UDP)** and **EasyTier (`tcp`/`udp`/`ws`/`wss`/`wg`)** with up to 1000 packets, latency, jitter, packet loss, **bidirectional bandwidth speed test (↓ RX / ↑ TX Mbps)** on all passing transports, automatic best-tunnel recommendation, and 1-click prefilled tunnel creation (plus one-way ICMP/TCP fallback when no listener is active)
 - 🔧 **Unified Rich TUI**: Manage both **L2TPv3** and **EasyTier** tunnels simultaneously from one menu — choose tunnel type when creating a tunnel, with **Edit Tunnel** support
 - 📊 **Live Monitor (`rich.live`)**: Real-time RX/TX Mbps throughput, ping latency, total traffic, and active port connections across all tunnels
 - 🤖 **Non-Interactive CLI**: `vortexl2 status --json`, `vortexl2 list --json`, `vortexl2 test <ip> --json`, `vortexl2 probe-listen`, `vortexl2 restart [name|all|forwards]`, `vortexl2 monitor`
@@ -51,7 +51,7 @@ Both **L2TPv3** and **EasyTier** run simultaneously — simply choose the tunnel
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.6.1
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.7.0
 ```
 
 ## 🚀 Quick Start

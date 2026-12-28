@@ -654,18 +654,28 @@ def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monk
             token="tok-123",
             count=2,
             timeout_sec=1.0,
+            speed_test=True,
+            speed_duration_sec=0.25,
         )
         assert report["mode"] == "two_way"
         by_id = {r["id"]: r for r in report["results"]}
         for key in ("l2tpv3_udp", "easytier_tcp", "easytier_udp", "easytier_ws", "easytier_wg"):
             assert by_id[key]["status"] == "pass", f"{key} failed: {by_id[key]}"
             assert by_id[key]["reachable"] is True
+            assert (by_id[key].get("tx_mbps") or 0) > 0, f"{key} missing tx_mbps: {by_id[key]}"
+            assert (by_id[key].get("rx_mbps") or 0) > 0, f"{key} missing rx_mbps: {by_id[key]}"
+            assert (by_id[key].get("throughput_mbps") or 0) > 0
         if srv.tls_supported:
             assert by_id["easytier_wss"]["status"] == "pass"
+            assert (by_id["easytier_wss"].get("tx_mbps") or 0) > 0
+            assert (by_id["easytier_wss"].get("rx_mbps") or 0) > 0
         if srv.raw_ip_supported:
             assert by_id["l2tpv3_ip"]["status"] == "pass"
+            assert (by_id["l2tpv3_ip"].get("tx_mbps") or 0) > 0
+            assert (by_id["l2tpv3_ip"].get("rx_mbps") or 0) > 0
         assert report["recommended"]["prefill"] is not None
         assert report["recommended"]["prefill"]["remote_ip"] == "127.0.0.1"
+        assert (report["recommended"].get("throughput_mbps") or 0) > 0
 
         # Token mismatch should report explicit mismatch diagnostic
         mismatch = tester_mod.run_tunnel_test(
@@ -702,13 +712,17 @@ def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monk
     r_start = client.post("/api/tester/listener", json={"action": "start", "port": closed_port, "token": "api-tok"})
     assert r_start.status_code == 200 and r_start.json()["running"] is True
     try:
-        r_run = client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 2})
+        r_run = client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 2, "speed_test": True})
         assert r_run.status_code == 200
-        assert r_run.json()["mode"] == "two_way"
+        d_run = r_run.json()
+        assert d_run["mode"] == "two_way"
+        by_id_api = {r["id"]: r for r in d_run["results"]}
+        assert (by_id_api["easytier_tcp"].get("rx_mbps") or 0) > 0
+        assert (by_id_api["easytier_udp"].get("tx_mbps") or 0) > 0
 
         # High packet count up to 1000 supported; >1000 rejected
         assert client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 1001}).status_code == 422
-        r_1000 = client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 1000})
+        r_1000 = client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 1000, "speed_test": False})
         assert r_1000.status_code == 200
         d_1000 = r_1000.json()
         assert d_1000["mode"] == "two_way"

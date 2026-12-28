@@ -1174,6 +1174,7 @@ tr:last-child td {
 th.num-col,
 td.num-col {
   text-align: end;
+  white-space: nowrap;
 }
 
 /* Chart & Topology Containers */
