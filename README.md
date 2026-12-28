@@ -11,12 +11,12 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.4.0
+                                    v4.4.1
 ```
 
 ## ✨ Features
 
-- 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Bilingual EN/FA (RTL) responsive web UI with fluid sliding drawers/tabs, real-time throughput chart, live topology map, simultaneous L2TPv3 + EasyTier management, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
+- 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Cross-OS responsive web UI with fluid sliding drawers/tabs, real-time throughput chart, live topology map, simultaneous L2TPv3 + EasyTier management, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
 - 🔧 **Unified Rich TUI**: Manage both **L2TPv3** and **EasyTier** tunnels simultaneously from one menu — choose tunnel type when creating a tunnel, with **Edit Tunnel** support
 - 📊 **Live Monitor (`rich.live`)**: Real-time RX/TX Mbps throughput, ping latency, total traffic, and active port connections across all tunnels
 - 🤖 **Non-Interactive CLI**: `vortexl2 status --json`, `vortexl2 list --json`, `vortexl2 restart [name|all|forwards]`, `vortexl2 monitor`
@@ -50,7 +50,7 @@ Both **L2TPv3** and **EasyTier** run simultaneously — simply choose the tunnel
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.4.0
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.4.1
 ```
 
 ## 🚀 Quick Start

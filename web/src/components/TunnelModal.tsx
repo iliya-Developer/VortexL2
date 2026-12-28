@@ -1,13 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, ChevronDown, Eye, EyeOff, SlidersHorizontal, X } from "lucide-react";
 import { apiFetch } from "../api";
-import { Lang, translations } from "../i18n";
+import { t } from "../i18n";
 
 interface Props {
   open: boolean;
   mode: "l2tpv3" | "easytier";
   editTunnel: Record<string, any> | null;
-  lang: Lang;
   onClose: () => void;
   onSaved: (msg: string) => void;
   onError: (msg: string) => void;
@@ -17,12 +16,10 @@ export const TunnelModal: React.FC<Props> = ({
   open,
   mode,
   editTunnel,
-  lang,
   onClose,
   onSaved,
   onError,
 }) => {
-  const t = translations[lang];
   const isEdit = Boolean(editTunnel);
   const [selectedMode, setSelectedMode] = useState<"l2tpv3" | "easytier">(mode);
   const activeMode = isEdit ? mode : selectedMode;
@@ -231,7 +228,7 @@ export const TunnelModal: React.FC<Props> = ({
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={onClose}>
       <div className="glass-card-strong modal-panel" onClick={(e) => e.stopPropagation()}>
-        <div className="page-header" style={{ marginBottom: 16 }}>
+        <div className="modal-header">
           <div className="page-title-row">
             <span className="page-marker" aria-hidden="true" />
             <h2 className="page-title" style={{ fontSize: 18 }}>
@@ -243,7 +240,7 @@ export const TunnelModal: React.FC<Props> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <form onSubmit={handleSubmit} className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           {!isEdit && (
             <>
               <div

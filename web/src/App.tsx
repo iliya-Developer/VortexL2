@@ -25,7 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { apiFetch, copyToClipboard, formatBytes, formatUptime, OverviewResponse } from "./api";
-import { Lang, translations } from "./i18n";
+import { t } from "./i18n";
 import { installLiquidRipples } from "./motion";
 import { HudBackdrop } from "./components/HudBackdrop";
 import { LiveTopologyMap } from "./components/LiveTopologyMap";
@@ -42,9 +42,6 @@ interface ToastItem {
 }
 
 export function App() {
-  const [lang, setLang] = useState<Lang>(() => (localStorage.getItem("vortexl2_lang") as Lang) || "en");
-  const t = translations[lang];
-
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [username, setUsername] = useState("admin");
@@ -124,12 +121,6 @@ export function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-
-  useEffect(() => {
-    document.documentElement.lang = lang;
-    document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
-    localStorage.setItem("vortexl2_lang", lang);
-  }, [lang]);
 
   useEffect(() => {
     apiFetch<{ authenticated: boolean; username?: string }>("/api/auth/me")
@@ -423,23 +414,14 @@ export function App() {
         <HudBackdrop />
         <div className="login-wrap">
           <div className="glass-card-strong login-card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              <div className="brand-mark">
-                <Network size={20} />
-              </div>
-              <div>
-                <div className="brand-title">{t.appTitle}</div>
-                <div className="brand-sub">{t.appSubtitle}</div>
-              </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 20 }}>
+            <div className="brand-mark">
+              <Network size={20} />
             </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setLang(lang === "en" ? "fa" : "en")}
-            >
-              {lang === "en" ? "فارسی" : "EN"}
-            </button>
+            <div>
+              <div className="brand-title">{t.appTitle}</div>
+              <div className="brand-sub">{t.appSubtitle}</div>
+            </div>
           </div>
 
           <h1 className="page-title" style={{ fontSize: 20, marginBottom: 4 }}>{t.loginTitle}</h1>
@@ -560,20 +542,10 @@ export function App() {
       </nav>
 
       <div className="sidebar-footer">
-        <div style={{ display: "flex", gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-sm"
-            style={{ flex: 1 }}
-            onClick={() => setLang(lang === "en" ? "fa" : "en")}
-          >
-            {lang === "en" ? "فارسی" : "English"}
-          </button>
-          <button type="button" className="btn btn-sm btn-danger" onClick={handleLogout} title={t.signOut}>
-            <LogOut size={14} />
-            <span>{t.signOut}</span>
-          </button>
-        </div>
+        <button type="button" className="btn btn-sm btn-danger" style={{ width: "100%" }} onClick={handleLogout} title={t.signOut}>
+          <LogOut size={14} />
+          <span>{t.signOut}</span>
+        </button>
       </div>
     </>
   );
@@ -617,8 +589,17 @@ export function App() {
             <span style={{ fontWeight: 700 }}>{t.appTitle}</span>
             <span className="pill pill-accent mono">L2TP + ET</span>
           </div>
-          <button type="button" className="btn btn-sm" onClick={() => setLang(lang === "en" ? "fa" : "en")}>
-            {lang === "en" ? "فارسی" : "EN"}
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => {
+              setEditTunnelObj(null);
+              setTunnelModalMode("l2tpv3");
+              setTunnelModalOpen(true);
+            }}
+          >
+            <Plus size={14} />
+            <span>{t.newTunnel}</span>
           </button>
         </header>
 
@@ -1146,7 +1127,7 @@ export function App() {
 
               <section className="glass-card">
                 <h2 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 600 }}>{t.addForwards}</h2>
-                <form onSubmit={handleAddForwards} className="grid grid-4" style={{ alignItems: "end" }}>
+                <form onSubmit={handleAddForwards} className="grid grid-form-4" style={{ alignItems: "end" }}>
                   <div className="field">
                     <label className="field-label">{t.tunnelLabel}</label>
                     <select
@@ -1290,7 +1271,7 @@ export function App() {
                 <div className="grid grid-2" style={{ alignItems: "end" }}>
                   <div className="field">
                     <label className="field-label">Custom DNS IPv4</label>
-                    <div style={{ display: "flex", gap: 8 }}>
+                    <div className="inline-row">
                       <input
                         className="input mono"
                         value={customDnsIp}
@@ -1308,7 +1289,7 @@ export function App() {
                   </div>
                   <div className="field">
                     <label className="field-label">Auto-Check Interval (1-24 hours)</label>
-                    <div style={{ display: "flex", gap: 8 }}>
+                    <div className="inline-row">
                       <input
                         className="input mono"
                         type="number"
@@ -1372,9 +1353,9 @@ export function App() {
                 <h1 className="page-title">{t.navSystem}</h1>
               </div>
 
-              <div className="grid grid-2">
+              <div className="grid grid-2 grid-start">
                 <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <Shield size={17} />
                       <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.watchdogTitle}</h2>
@@ -1397,16 +1378,35 @@ export function App() {
                 </section>
 
                 <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <Cpu size={17} />
-                    <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.tcpOptTitle}</h2>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Cpu size={17} />
+                      <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.tcpOptTitle}</h2>
+                    </div>
+                    <span className="pill pill-accent mono">BBR + FQ</span>
                   </div>
-                  <button type="button" className="btn btn-primary" style={{ alignSelf: "flex-start" }} onClick={handleTcpOptimize}>
-                    {t.applyTcpOpt}
-                  </button>
-                  {tcpOutput && <pre className="log-view">{tcpOutput}</pre>}
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <button type="button" className="btn btn-primary" onClick={handleTcpOptimize}>
+                      {t.applyTcpOpt}
+                    </button>
+                  </div>
                 </section>
               </div>
+
+              {tcpOutput && (
+                <section className="glass-card mode-pane-enter" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Cpu size={16} />
+                      <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.tcpOptOutputTitle}</h2>
+                    </div>
+                    <button type="button" className="btn btn-icon btn-sm" onClick={() => setTcpOutput("")} aria-label="Close output">
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <pre className="log-view" style={{ maxHeight: 260 }}>{tcpOutput}</pre>
+                </section>
+              )}
 
               <section className="glass-card">
                 <h2 style={{ margin: "0 0 14px", fontSize: 15, fontWeight: 600 }}>{t.cronTitle}</h2>
@@ -1416,7 +1416,7 @@ export function App() {
                       Forward Daemon Auto-Restart (minutes) —{" "}
                       <span className="mono">{overview?.cron.forward.schedule || "Disabled"}</span>
                     </label>
-                    <div style={{ display: "flex", gap: 8 }}>
+                    <div className="inline-row">
                       <input
                         className="input mono"
                         type="number"
@@ -1439,7 +1439,7 @@ export function App() {
                       EasyTier Tunnels Auto-Restart (minutes) —{" "}
                       <span className="mono">{overview?.cron.easytier.schedule || "Disabled"}</span>
                     </label>
-                    <div style={{ display: "flex", gap: 8 }}>
+                    <div className="inline-row">
                       <input
                         className="input mono"
                         type="number"
@@ -1474,10 +1474,10 @@ export function App() {
                     <Server size={16} />
                     <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.logsTitle}</h2>
                   </div>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <div className="inline-row" style={{ flex: "1 1 260px", justifyContent: "flex-end" }}>
                     <select
                       className="select mono"
-                      style={{ width: "auto", minWidth: 240 }}
+                      style={{ flex: "1 1 200px", maxWidth: 320 }}
                       value={logService}
                       onChange={(e) => {
                         setLogService(e.target.value);
@@ -1490,7 +1490,7 @@ export function App() {
                         </option>
                       ))}
                     </select>
-                    <button type="button" className="btn" onClick={() => refreshLogs()}>
+                    <button type="button" className="btn" onClick={() => refreshLogs()} aria-label="Refresh logs">
                       <RefreshCw size={14} />
                     </button>
                   </div>
@@ -1559,7 +1559,6 @@ export function App() {
         open={tunnelModalOpen}
         mode={tunnelModalMode}
         editTunnel={editTunnelObj}
-        lang={lang}
         onClose={() => setTunnelModalOpen(false)}
         onSaved={(msg) => {
           pushToast("positive", msg);
