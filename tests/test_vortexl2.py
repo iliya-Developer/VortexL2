@@ -22,6 +22,7 @@ import vortexl2.network_check as net_mod
 import vortexl2.forward as fwd_mod
 import vortexl2.live_monitor as live_mod
 import vortexl2.main as main_mod
+import vortexl2.web_server as web_mod
 
 
 @pytest.fixture
@@ -503,3 +504,55 @@ def test_cli_list_status_and_restart(isolated_dirs, capsys):
         rc3 = main_mod.cmd_restart("cli-et")
     assert rc3 == 0
     mock_rst.assert_called_once()
+
+
+def test_web_panel_auth_api_and_static_spa(isolated_dirs, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    conf_dir, _ = isolated_dirs
+    monkeypatch.setattr(web_mod, "CONFIG_DIR", conf_dir)
+    monkeypatch.setattr(web_mod, "WEB_CONFIG_FILE", conf_dir / "web_config.yaml")
+    web_mod.ensure_web_config(initial_password="test-secret-pass")
+
+    client = TestClient(web_mod.app)
+
+    # Health & SPA index
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["ok"] is True
+
+    r_spa = client.get("/")
+    assert r_spa.status_code == 200
+    assert "VortexL2" in r_spa.text
+
+    # Unauthenticated overview rejected
+    assert client.get("/api/overview").status_code == 401
+
+    # Wrong password rejected
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "wrong"}).status_code == 401
+
+    # Valid login sets cookie & returns token
+    r_login = client.post("/api/auth/login", json={"username": "admin", "password": "test-secret-pass"})
+    assert r_login.status_code == 200
+    assert r_login.json()["ok"] is True
+
+    # Authenticated endpoints work
+    r_me = client.get("/api/auth/me")
+    assert r_me.status_code == 200 and r_me.json()["authenticated"] is True
+
+    r_ov = client.get("/api/overview")
+    assert r_ov.status_code == 200
+    assert "tunnel_mode" in r_ov.json()
+
+    r_def = client.get("/api/network/defaults?side=IRAN&mode=easytier")
+    assert r_def.status_code == 200
+    assert r_def.json()["mode"] == "easytier"
+
+    r_dns = client.get("/api/dns")
+    assert r_dns.status_code == 200
+
+    # Change password and verify new password works
+    r_pw = client.post("/api/auth/password", json={"current_password": "test-secret-pass", "new_password": "new-pass-99"})
+    assert r_pw.status_code == 200
+    client.post("/api/auth/logout")
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "new-pass-99"}).status_code == 200

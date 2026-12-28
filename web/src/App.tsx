@@ -1,0 +1,1438 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  ArrowLeftRight,
+  Check,
+  Copy,
+  Cpu,
+  Eye,
+  EyeOff,
+  Globe,
+  KeyRound,
+  LogOut,
+  Menu,
+  Network,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  ScrollText,
+  Server,
+  Shield,
+  Trash2,
+  X,
+} from "lucide-react";
+import { apiFetch, copyToClipboard, formatBytes, OverviewResponse } from "./api";
+import { Lang, translations } from "./i18n";
+import { ThroughputChart, TrafficPoint } from "./components/ThroughputChart";
+import { TunnelModal } from "./components/TunnelModal";
+
+type NavTab = "overview" | "tunnels" | "forwards" | "dns" | "system" | "logs";
+
+interface ToastItem {
+  id: number;
+  kind: "positive" | "negative";
+  text: string;
+}
+
+export function App() {
+  const [lang, setLang] = useState<Lang>(() => (localStorage.getItem("vortexl2_lang") as Lang) || "en");
+  const t = translations[lang];
+
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [username, setUsername] = useState("admin");
+  const [password, setPassword] = useState("");
+  const [showLoginPw, setShowLoginPw] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  const [tab, setTab] = useState<NavTab>("overview");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [liveEnabled, setLiveEnabled] = useState(true);
+
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [history, setHistory] = useState<TrafficPoint[]>([]);
+  const [l2tpTunnels, setL2tpTunnels] = useState<Record<string, any>[]>([]);
+  const [etTunnels, setEtTunnels] = useState<Record<string, any>[]>([]);
+
+  // Modals
+  const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
+  const [editTunnelObj, setEditTunnelObj] = useState<Record<string, any> | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+
+  // Forwards form
+  const [fwdTunnel, setFwdTunnel] = useState("");
+  const [fwdPorts, setFwdPorts] = useState("");
+  const [fwdProto, setFwdProto] = useState<"tcp" | "udp" | "both">("tcp");
+
+  // DNS state
+  const [dnsStatus, setDnsStatus] = useState<Record<string, any> | null>(null);
+  const [dnsResults, setDnsResults] = useState<Record<string, any>[]>([]);
+  const [dnsScanning, setDnsScanning] = useState(false);
+  const [customDnsIp, setCustomDnsIp] = useState("");
+
+  // System / Cron / TCP
+  const [fwdCronMin, setFwdCronMin] = useState(60);
+  const [etCronMin, setEtCronMin] = useState(60);
+  const [dnsCronHours, setDnsCronHours] = useState(4);
+  const [tcpOutput, setTcpOutput] = useState("");
+
+  // Logs & Password
+  const [logService, setLogService] = useState("vortexl2-forward-daemon.service");
+  const [availableServices, setAvailableServices] = useState<string[]>([
+    "vortexl2-forward-daemon.service",
+    "vortexl2-tunnel.service",
+    "vortexl2-watchdog.service",
+    "vortexl2-web.service",
+  ]);
+  const [logOutput, setLogOutput] = useState("");
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const pushToast = useCallback((kind: "positive" | "negative", text: string) => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((x) => x.id !== id));
+    }, 4200);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
+    localStorage.setItem("vortexl2_lang", lang);
+  }, [lang]);
+
+  useEffect(() => {
+    apiFetch<{ authenticated: boolean; username?: string }>("/api/auth/me")
+      .then((res) => {
+        setAuthenticated(res.authenticated);
+        if (res.username) setUsername(res.username);
+      })
+      .catch(() => setAuthenticated(false))
+      .finally(() => setAuthChecked(true));
+  }, []);
+
+  const refreshOverview = useCallback(async () => {
+    try {
+      const data = await apiFetch<OverviewResponse>("/api/overview");
+      setOverview(data);
+      const totalRx = data.tunnels.reduce((s, x) => s + (x.rx_mbps || 0), 0);
+      const totalTx = data.tunnels.reduce((s, x) => s + (x.tx_mbps || 0), 0);
+      setHistory((prev) => [...prev.slice(-29), { time: data.timestamp, rxMbps: totalRx, txMbps: totalTx }]);
+      if (!fwdTunnel && data.tunnels.length > 0) {
+        setFwdTunnel(data.tunnels[0].name);
+      }
+    } catch (err: any) {
+      if (String(err.message).includes("401") || String(err.message).includes("Authentication")) {
+        setAuthenticated(false);
+      }
+    }
+  }, [fwdTunnel]);
+
+  const refreshTunnels = useCallback(async (mode?: "l2tpv3" | "easytier") => {
+    const activeMode = mode || overview?.tunnel_mode || "l2tpv3";
+    try {
+      if (activeMode === "easytier") {
+        const res = await apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/easytier");
+        setEtTunnels(res.tunnels);
+      } else {
+        const res = await apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/l2tpv3");
+        setL2tpTunnels(res.tunnels);
+      }
+    } catch {
+      // ignore
+    }
+  }, [overview?.tunnel_mode]);
+
+  const refreshDns = useCallback(async () => {
+    try {
+      const res = await apiFetch<Record<string, any>>("/api/dns");
+      setDnsStatus(res);
+      if (res.check_interval_hours) setDnsCronHours(Number(res.check_interval_hours));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshLogs = useCallback(async (svc?: string) => {
+    const target = svc || logService;
+    try {
+      const res = await apiFetch<{ service: string; available_services: string[]; output: string }>(
+        `/api/logs?service=${encodeURIComponent(target)}&lines=80`
+      );
+      setAvailableServices(res.available_services);
+      setLogOutput(res.output);
+    } catch (err: any) {
+      setLogOutput(err.message || "Failed to load logs");
+    }
+  }, [logService]);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    refreshOverview();
+  }, [authenticated, refreshOverview]);
+
+  useEffect(() => {
+    if (!authenticated || !liveEnabled) return;
+    const timer = setInterval(() => {
+      refreshOverview();
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [authenticated, liveEnabled, refreshOverview]);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    if (tab === "tunnels") refreshTunnels();
+    if (tab === "dns") refreshDns();
+    if (tab === "logs") refreshLogs();
+  }, [authenticated, tab, overview?.tunnel_mode, refreshTunnels, refreshDns, refreshLogs]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    setLoggingIn(true);
+    try {
+      await apiFetch("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      setAuthenticated(true);
+      setPassword("");
+    } catch (err: any) {
+      setLoginError(err.message || "Login failed");
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    setAuthenticated(false);
+  };
+
+  const handleSwitchTunnelMode = async () => {
+    if (!overview) return;
+    const target = overview.tunnel_mode === "l2tpv3" ? "easytier" : "l2tpv3";
+    try {
+      const res = await apiFetch<{ message: string }>("/api/mode/tunnel", {
+        method: "POST",
+        body: JSON.stringify({ tunnel_mode: target }),
+      });
+      pushToast("positive", res.message);
+      await refreshOverview();
+      await refreshTunnels(target);
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleSwitchForwardMode = async (mode: string) => {
+    try {
+      const res = await apiFetch<{ message: string }>("/api/mode/forward", {
+        method: "POST",
+        body: JSON.stringify({ forward_mode: mode }),
+      });
+      if (mode === "haproxy") setFwdProto("tcp");
+      pushToast("positive", res.message);
+      await refreshOverview();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleRestartTunnel = async (name: string) => {
+    const mode = overview?.tunnel_mode || "l2tpv3";
+    try {
+      const res = await apiFetch<{ message: string }>(`/api/tunnels/${mode}/${encodeURIComponent(name)}/restart`, {
+        method: "POST",
+      });
+      pushToast("positive", res.message);
+      await refreshOverview();
+      await refreshTunnels();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    const mode = overview?.tunnel_mode || "l2tpv3";
+    try {
+      const res = await apiFetch<{ message: string }>(`/api/tunnels/${mode}/${encodeURIComponent(deleteTarget)}`, {
+        method: "DELETE",
+      });
+      pushToast("positive", res.message);
+      setDeleteTarget(null);
+      await refreshOverview();
+      await refreshTunnels();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleAddForwards = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetTunnel = fwdTunnel || overview?.tunnels[0]?.name;
+    if (!targetTunnel) {
+      pushToast("negative", "Create a tunnel first");
+      return;
+    }
+    try {
+      const res = await apiFetch<{ message: string }>("/api/forwards/add", {
+        method: "POST",
+        body: JSON.stringify({ tunnel_name: targetTunnel, ports: fwdPorts, protocol: fwdProto }),
+      });
+      pushToast("positive", res.message);
+      setFwdPorts("");
+      await refreshOverview();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleRemoveForward = async (tunnelName: string, port: number) => {
+    try {
+      const res = await apiFetch<{ message: string }>("/api/forwards/remove", {
+        method: "POST",
+        body: JSON.stringify({ tunnel_name: tunnelName, ports: String(port) }),
+      });
+      pushToast("positive", res.message);
+      await refreshOverview();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleScanDns = async () => {
+    setDnsScanning(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; best: any; applied_message: string; results: any[] }>(
+        "/api/dns/scan?apply_best=true",
+        { method: "POST" }
+      );
+      setDnsResults(res.results || []);
+      if (res.best) {
+        pushToast("positive", `Best DNS: ${res.best.name} (${res.best.ip}) — ${res.best.score_ms}ms`);
+      } else {
+        pushToast("negative", "No working DNS found");
+      }
+      await refreshDns();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    } finally {
+      setDnsScanning(false);
+    }
+  };
+
+  const handleApplyDns = async (ip: string, name: string) => {
+    try {
+      const res = await apiFetch<{ message: string }>(
+        `/api/dns/apply?ip=${encodeURIComponent(ip)}&name=${encodeURIComponent(name)}`,
+        { method: "POST" }
+      );
+      pushToast("positive", res.message);
+      await refreshDns();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleCron = async (target: "forward" | "easytier" | "dns", enabled: boolean, interval: number) => {
+    try {
+      const res = await apiFetch<{ message: string }>("/api/cron", {
+        method: "POST",
+        body: JSON.stringify({ target, enabled, interval }),
+      });
+      pushToast("positive", res.message);
+      await refreshOverview();
+      if (target === "dns") await refreshDns();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleWatchdog = async (action: "start" | "stop" | "restart") => {
+    try {
+      const res = await apiFetch<{ status: string }>("/api/watchdog", {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      });
+      pushToast("positive", `Watchdog: ${res.status}`);
+      await refreshOverview();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleTcpOptimize = async () => {
+    try {
+      const res = await apiFetch<{ ok: boolean; output: string }>("/api/system/tcp-optimize", { method: "POST" });
+      setTcpOutput(res.output);
+      pushToast(res.ok ? "positive" : "negative", res.ok ? "TCP optimization applied" : "Partial failure");
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await apiFetch<{ message: string }>("/api/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ current_password: curPw, new_password: newPw }),
+      });
+      pushToast("positive", res.message);
+      setCurPw("");
+      setNewPw("");
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handleCopy = (cmd: string) => {
+    if (copyToClipboard(cmd)) {
+      setCopiedCmd(cmd);
+      setTimeout(() => setCopiedCmd(null), 1800);
+    }
+  };
+
+  if (!authChecked) {
+    return (
+      <div className="login-wrap">
+        <div className="glass-card" style={{ padding: 24 }}>Loading VortexL2...</div>
+      </div>
+    );
+  }
+
+  if (!authenticated) {
+    return (
+      <div className="login-wrap">
+        <div className="glass-card-strong login-card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <div className="brand-mark">
+                <Network size={20} />
+              </div>
+              <div>
+                <div className="brand-title">{t.appTitle}</div>
+                <div className="brand-sub">{t.appSubtitle}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setLang(lang === "en" ? "fa" : "en")}
+            >
+              {lang === "en" ? "فارسی" : "EN"}
+            </button>
+          </div>
+
+          <h1 className="page-title" style={{ fontSize: 20, marginBottom: 4 }}>{t.loginTitle}</h1>
+          <p className="page-subtitle" style={{ marginBottom: 18 }}>{t.loginSubtitle}</p>
+
+          <form onSubmit={handleLogin} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="field">
+              <label className="field-label">{t.username}</label>
+              <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} required />
+            </div>
+            <div className="field">
+              <label className="field-label">{t.password}</label>
+              <div style={{ position: "relative" }}>
+                <input
+                  className="input"
+                  type={showLoginPw ? "text" : "password"}
+                  style={{ paddingInlineEnd: 38 }}
+                  placeholder="••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="btn btn-icon btn-sm"
+                  onClick={() => setShowLoginPw(!showLoginPw)}
+                  aria-label="Toggle password visibility"
+                  style={{ position: "absolute", insetInlineEnd: 4, top: 4, width: 30, height: 30, border: "none", background: "transparent" }}
+                >
+                  {showLoginPw ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
+            </div>
+            {loginError && (
+              <div className="pill pill-negative" style={{ height: "auto", padding: "8px 12px", borderRadius: 10, whiteSpace: "normal" }}>
+                {loginError}
+              </div>
+            )}
+            <button type="submit" className="btn btn-primary" style={{ height: 40, marginTop: 4 }} disabled={loggingIn}>
+              <KeyRound size={15} />
+              <span>{loggingIn ? t.signingIn : t.signIn}</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  const navItems: { id: NavTab; label: string; icon: React.ReactNode }[] = [
+    { id: "overview", label: t.navOverview, icon: <Activity size={16} /> },
+    { id: "tunnels", label: t.navTunnels, icon: <Network size={16} /> },
+    { id: "forwards", label: t.navForwards, icon: <ArrowLeftRight size={16} /> },
+    { id: "dns", label: t.navDns, icon: <Globe size={16} /> },
+    { id: "system", label: t.navSystem, icon: <Shield size={16} /> },
+    { id: "logs", label: t.navLogs, icon: <ScrollText size={16} /> },
+  ];
+
+  const activeTunnelsCount = overview?.tunnels.filter((x) => x.running).length || 0;
+  const totalTunnelsCount = overview?.tunnels.length || 0;
+  const totalRxMbps = overview?.tunnels.reduce((s, x) => s + (x.rx_mbps || 0), 0) || 0;
+  const totalTxMbps = overview?.tunnels.reduce((s, x) => s + (x.tx_mbps || 0), 0) || 0;
+  const validLatencies = (overview?.tunnels || []).map((x) => x.latency_ms).filter((v): v is number => v !== null);
+  const avgLatency = validLatencies.length > 0 ? validLatencies.reduce((a, b) => a + b, 0) / validLatencies.length : null;
+  const activeForwardsCount = overview?.forwards.filter((f) => f.active).length || 0;
+  const totalForwardsCount = overview?.forwards.length || 0;
+
+  const renderSidebarContent = (isMobile = false) => (
+    <>
+      <div className="brand-row" style={{ justifyContent: "space-between" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div className="brand-mark">
+            <Network size={19} />
+          </div>
+          <div>
+            <div className="brand-title">{t.appTitle}</div>
+            <div className="brand-sub mono">v{overview?.version || "4.2.0"}</div>
+          </div>
+        </div>
+        {isMobile && (
+          <button type="button" className="btn btn-icon btn-sm" onClick={() => setDrawerOpen(false)} aria-label="Close menu">
+            <X size={16} />
+          </button>
+        )}
+      </div>
+
+      <div style={{ marginBottom: 12, paddingInline: 4, display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <span className="pill pill-accent mono">{(overview?.tunnel_mode || "l2tpv3").toUpperCase()}</span>
+        <span className="pill pill-neutral mono">{(overview?.forward_mode || "none").toUpperCase()}</span>
+      </div>
+
+      <nav className="nav-list" aria-label="Main navigation">
+        {navItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={`nav-item ${tab === item.id ? "active" : ""}`}
+            onClick={() => {
+              setTab(item.id);
+              setDrawerOpen(false);
+            }}
+          >
+            {item.icon}
+            <span>{item.label}</span>
+          </button>
+        ))}
+      </nav>
+
+      <div className="sidebar-footer">
+        <div style={{ display: "flex", gap: 8 }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{ flex: 1 }}
+            onClick={() => setLang(lang === "en" ? "fa" : "en")}
+          >
+            {lang === "en" ? "فارسی" : "English"}
+          </button>
+          <button type="button" className="btn btn-sm btn-danger" onClick={handleLogout} title={t.signOut}>
+            <LogOut size={14} />
+            <span>{t.signOut}</span>
+          </button>
+        </div>
+      </div>
+    </>
+  );
+
+  const activeTunnelList = overview?.tunnel_mode === "easytier" ? etTunnels : l2tpTunnels;
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">{renderSidebarContent(false)}</aside>
+
+      {drawerOpen && (
+        <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)}>
+          <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+            {renderSidebarContent(true)}
+          </div>
+        </div>
+      )}
+
+      <div className="main-area">
+        <header className="mobile-topbar">
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button type="button" className="btn btn-icon btn-sm" onClick={() => setDrawerOpen(true)} aria-label="Open menu">
+              <Menu size={17} />
+            </button>
+            <span style={{ fontWeight: 700 }}>{t.appTitle}</span>
+            <span className="pill pill-accent mono">{(overview?.tunnel_mode || "l2tpv3").toUpperCase()}</span>
+          </div>
+          <button type="button" className="btn btn-sm" onClick={() => setLang(lang === "en" ? "fa" : "en")}>
+            {lang === "en" ? "فارسی" : "EN"}
+          </button>
+        </header>
+
+        <main className="canvas">
+          {/* OVERVIEW TAB */}
+          {tab === "overview" && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h1 className="page-title">{t.navOverview}</h1>
+                  <p className="page-subtitle">
+                    <span className="mono">{overview?.local_public_ip || "0.0.0.0"}</span> ·{" "}
+                    <span className="mono">{overview?.timestamp || "--:--:--"}</span>
+                  </p>
+                </div>
+                <div className="header-actions">
+                  <button type="button" className="btn" onClick={() => setLiveEnabled(!liveEnabled)}>
+                    {liveEnabled ? <Pause size={14} /> : <Play size={14} />}
+                    <span>{liveEnabled ? t.liveOn : t.livePaused}</span>
+                  </button>
+                  <button type="button" className="btn" onClick={handleSwitchTunnelMode}>
+                    <ArrowLeftRight size={14} />
+                    <span>{t.switchMode}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setEditTunnelObj(null);
+                      setTunnelModalOpen(true);
+                    }}
+                  >
+                    <Plus size={15} />
+                    <span>{t.newTunnel}</span>
+                  </button>
+                </div>
+              </div>
+
+              <section className="glass-card kpi-strip">
+                <div className="kpi-cell">
+                  <span className="kpi-label">{t.activeTunnels}</span>
+                  <span className="kpi-value">
+                    <span className="num">{activeTunnelsCount} / {totalTunnelsCount}</span>
+                  </span>
+                  <span className="kpi-sub"><span className="mono">{(overview?.tunnel_mode || "l2tpv3").toUpperCase()}</span></span>
+                </div>
+                <div className="kpi-cell">
+                  <span className="kpi-label">{t.liveThroughput}</span>
+                  <span className="kpi-value">
+                    <span className="num">{(totalRxMbps + totalTxMbps).toFixed(2)} Mbps</span>
+                  </span>
+                  <span className="kpi-sub">
+                    <span className="num">RX {totalRxMbps.toFixed(2)} · TX {totalTxMbps.toFixed(2)}</span>
+                  </span>
+                </div>
+                <div className="kpi-cell">
+                  <span className="kpi-label">{t.avgLatency}</span>
+                  <span className="kpi-value">
+                    <span className="num">{avgLatency !== null ? `${avgLatency.toFixed(1)} ms` : "-"}</span>
+                  </span>
+                  <span className="kpi-sub"><span className="ltr-isolate">ICMP RTT</span></span>
+                </div>
+                <div className="kpi-cell">
+                  <span className="kpi-label">{t.activeForwards}</span>
+                  <span className="kpi-value">
+                    <span className="num">{activeForwardsCount} / {totalForwardsCount}</span>
+                  </span>
+                  <span className="kpi-sub"><span className="mono">{(overview?.forward_mode || "none").toUpperCase()}</span></span>
+                </div>
+              </section>
+
+              <div className="grid grid-overview">
+                <section className="glass-card">
+                  <div className="page-header" style={{ marginBottom: 12 }}>
+                    <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.throughputTitle}</h2>
+                    <div className="ltr-isolate" style={{ display: "flex", gap: 12, fontSize: 12, color: "var(--ink-secondary)" }}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <span className="dot" style={{ color: "#34d399" }} /> RX Mbps
+                      </span>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <span className="dot" style={{ color: "#a855f7" }} /> TX Mbps
+                      </span>
+                    </div>
+                  </div>
+                  <ThroughputChart points={history} />
+                </section>
+
+                <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.servicesTitle}</h2>
+                  {[
+                    { label: "Forward Daemon", state: overview?.services.forward_daemon || "inactive" },
+                    { label: "Watchdog", state: overview?.services.watchdog || "inactive" },
+                    { label: "L2TPv3 Service", state: overview?.services.tunnel || "inactive" },
+                    { label: "HAProxy", state: overview?.services.haproxy || "inactive" },
+                  ].map((svc) => (
+                    <div
+                      key={svc.label}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        padding: "10px 12px",
+                        borderRadius: 12,
+                        background: "rgba(18, 14, 31, 0.45)",
+                        border: "1px solid var(--glass-border)",
+                      }}
+                    >
+                      <span style={{ fontSize: 13, fontWeight: 500 }}>{svc.label}</span>
+                      <span className={`pill ${svc.state === "active" ? "pill-positive" : "pill-neutral"}`}>
+                        <span className="dot" />
+                        {svc.state === "active" ? t.stateActive : t.stateInactive}
+                      </span>
+                    </div>
+                  ))}
+                </section>
+              </div>
+
+              <section className="glass-card">
+                <div className="page-header" style={{ marginBottom: 12 }}>
+                  <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.tunnelsTitle}</h2>
+                </div>
+                {!overview?.tunnels.length ? (
+                  <p style={{ color: "var(--ink-muted)", margin: 0 }}>{t.noTunnels}</p>
+                ) : (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>{t.colName}</th>
+                          <th>{t.colInterface}</th>
+                          <th>{t.colTarget}</th>
+                          <th>{t.colStatus}</th>
+                          <th className="num-col">{t.colPing}</th>
+                          <th className="num-col">{t.colRate}</th>
+                          <th className="num-col">{t.colTotal}</th>
+                          <th className="num-col">{t.colActions}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {overview.tunnels.map((tun) => (
+                          <tr key={tun.name}>
+                            <td style={{ fontWeight: 600 }}>{tun.name}</td>
+                            <td><span className="mono">{tun.interface}</span></td>
+                            <td><span className="mono">{tun.remote_ip}</span></td>
+                            <td>
+                              <span className={`pill ${tun.reachable ? "pill-positive" : tun.running ? "pill-warning" : "pill-negative"}`}>
+                                <span className="dot" />
+                                {tun.reachable ? t.connected : tun.running ? t.upNoReply : t.stopped}
+                              </span>
+                            </td>
+                            <td className="num-col"><span className="num">{tun.latency_ms !== null ? `${tun.latency_ms.toFixed(1)} ms` : "-"}</span></td>
+                            <td className="num-col">
+                              <span className="num">{tun.rx_rate} / {tun.tx_rate}</span>
+                            </td>
+                            <td className="num-col">
+                              <span className="num">{formatBytes(tun.rx_bytes)} / {formatBytes(tun.tx_bytes)}</span>
+                            </td>
+                            <td className="num-col">
+                              <button type="button" className="btn btn-sm" onClick={() => handleRestartTunnel(tun.name)}>
+                                <RefreshCw size={13} />
+                                <span>{t.restart}</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
+          {/* TUNNELS TAB */}
+          {tab === "tunnels" && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h1 className="page-title">
+                    {t.navTunnels} ({(overview?.tunnel_mode || "l2tpv3").toUpperCase()})
+                  </h1>
+                </div>
+                <div className="header-actions">
+                  <button type="button" className="btn" onClick={handleSwitchTunnelMode}>
+                    <ArrowLeftRight size={14} />
+                    <span>{t.switchMode}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setEditTunnelObj(null);
+                      setTunnelModalOpen(true);
+                    }}
+                  >
+                    <Plus size={15} />
+                    <span>{t.newTunnel}</span>
+                  </button>
+                </div>
+              </div>
+
+              {!activeTunnelList.length ? (
+                <div className="glass-card">
+                  <p style={{ color: "var(--ink-muted)", margin: 0 }}>{t.noTunnels}</p>
+                </div>
+              ) : (
+                <div className="grid grid-2">
+                  {activeTunnelList.map((tun) => (
+                    <div key={tun.name} className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14, height: "100%" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                        <div>
+                          <div style={{ fontSize: 16, fontWeight: 700 }}>{tun.name}</div>
+                          <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                            {tun.interface_name !== tun.name
+                              ? tun.interface_name
+                              : tun.hostname && tun.hostname !== tun.name
+                              ? tun.hostname
+                              : overview?.tunnel_mode === "easytier"
+                              ? `RPC :${tun.rpc_port || 15888}`
+                              : "L2TPv3"}
+                          </div>
+                        </div>
+                        <span className={`pill ${tun.running ? "pill-positive" : "pill-negative"}`}>
+                          <span className="dot" />
+                          {tun.running ? t.running : t.stopped}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-2" style={{ gap: 10, fontSize: 12.5 }}>
+                        <div>
+                          <div style={{ color: "var(--ink-muted)" }}>Local</div>
+                          <div className="mono">{tun.interface_ip || tun.local_ip}</div>
+                        </div>
+                        <div>
+                          <div style={{ color: "var(--ink-muted)" }}>Remote / Peer</div>
+                          <div className="mono">{tun.remote_ip || tun.peer_ip || "-"}</div>
+                        </div>
+                        <div>
+                          <div style={{ color: "var(--ink-muted)" }}>Forward Target</div>
+                          <div className="mono">{tun.remote_forward_ip || "-"}</div>
+                        </div>
+                        <div>
+                          <div style={{ color: "var(--ink-muted)" }}>Transport</div>
+                          <div className="mono">
+                            {overview?.tunnel_mode === "easytier"
+                              ? `${String(tun.protocol || "tcp").toUpperCase()}:${tun.port}`
+                              : tun.encap_type === "udp"
+                              ? `UDP:${tun.udp_port}`
+                              : "IP"}
+                          </div>
+                        </div>
+                      </div>
+
+                      {overview?.tunnel_mode === "easytier" && (tun.backup_peers?.length > 0 || tun.external_node) && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                          {tun.backup_peers?.length > 0 && (
+                            <span className="pill pill-neutral mono">
+                              +{tun.backup_peers.length} backup {tun.backup_peers.length === 1 ? "peer" : "peers"}
+                            </span>
+                          )}
+                          {tun.external_node && <span className="pill pill-neutral mono">relay: {tun.external_node}</span>}
+                        </div>
+                      )}
+
+                      {Array.isArray(tun.peers) && tun.peers.length > 0 && (
+                        <div className="table-wrap">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>Peer IP</th>
+                                <th>Cost</th>
+                                <th className="num-col">Latency</th>
+                                <th className="num-col">Loss</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {tun.peers.map((p: any, idx: number) => (
+                                <tr key={idx}>
+                                  <td><span className="mono">{p.ipv4}</span></td>
+                                  <td><span className="mono">{p.cost}</span></td>
+                                  <td className="num-col"><span className="num">{p.latency || "-"}</span></td>
+                                  <td className="num-col"><span className="num">{p.loss || "-"}</span></td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: "auto" }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setEditTunnelObj(tun);
+                            setTunnelModalOpen(true);
+                          }}
+                        >
+                          <Pencil size={13} />
+                          <span>{t.edit}</span>
+                        </button>
+                        <button type="button" className="btn btn-sm" onClick={() => handleRestartTunnel(tun.name)}>
+                          <RefreshCw size={13} />
+                          <span>{t.restart}</span>
+                        </button>
+                        <button type="button" className="btn btn-sm btn-danger" onClick={() => setDeleteTarget(tun.name)}>
+                          <Trash2 size={13} />
+                          <span>{t.delete}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* PORT FORWARDS TAB */}
+          {tab === "forwards" && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h1 className="page-title">{t.navForwards}</h1>
+                </div>
+                <div className="header-actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      apiFetch<{ message: string }>("/api/forwards/reload", { method: "POST" })
+                        .then((r) => pushToast("positive", r.message))
+                        .catch((e) => pushToast("negative", e.message))
+                    }
+                  >
+                    <Check size={14} />
+                    <span>{t.validateReload}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      apiFetch<{ message: string }>("/api/forwards/restart-daemon", { method: "POST" })
+                        .then((r) => pushToast("positive", r.message))
+                        .catch((e) => pushToast("negative", e.message))
+                    }
+                  >
+                    <RefreshCw size={14} />
+                    <span>{t.restartDaemon}</span>
+                  </button>
+                </div>
+              </div>
+
+              <section className="glass-card">
+                <h2 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 600 }}>{t.forwardEngine}</h2>
+                <div className="grid grid-4">
+                  {[
+                    { id: "none", title: "Disabled", desc: "Port forwarding off" },
+                    { id: "nftables", title: "nftables", desc: "Kernel-speed TCP & UDP NAT" },
+                    { id: "socat", title: "Socat", desc: "Per-port TCP & UDP services" },
+                    { id: "haproxy", title: "HAProxy", desc: "High-performance TCP proxy" },
+                  ].map((eng) => {
+                    const active = overview?.forward_mode === eng.id;
+                    return (
+                      <button
+                        key={eng.id}
+                        type="button"
+                        className="glass-card"
+                        onClick={() => handleSwitchForwardMode(eng.id)}
+                        style={{
+                          textAlign: "start",
+                          cursor: "pointer",
+                          padding: 14,
+                          borderColor: active ? "var(--accent-bright)" : "var(--glass-border)",
+                          background: active ? "rgba(147, 51, 234, 0.22)" : "rgba(20, 16, 34, 0.45)",
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                          <span style={{ fontWeight: 700, color: "var(--ink-primary)" }}>{eng.title}</span>
+                          {active && <span className="pill pill-accent">Active</span>}
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>{eng.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="glass-card">
+                <h2 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 600 }}>{t.addForwards}</h2>
+                <form onSubmit={handleAddForwards} className="grid grid-4" style={{ alignItems: "end" }}>
+                  <div className="field">
+                    <label className="field-label">{t.tunnelLabel}</label>
+                    <select
+                      className="select"
+                      value={fwdTunnel || overview?.tunnels[0]?.name || ""}
+                      onChange={(e) => setFwdTunnel(e.target.value)}
+                    >
+                      {(overview?.tunnels || []).map((tun) => (
+                        <option key={tun.name} value={tun.name}>
+                          {tun.name} ({tun.remote_ip})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">{t.portsLabel}</label>
+                    <input
+                      className="input mono"
+                      value={fwdPorts}
+                      onChange={(e) => setFwdPorts(e.target.value)}
+                      placeholder="443, 8443, 20000-20010"
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">{t.protocolLabel}</label>
+                    <select
+                      className="select"
+                      value={overview?.forward_mode === "haproxy" ? "tcp" : fwdProto}
+                      disabled={overview?.forward_mode === "haproxy"}
+                      onChange={(e) => setFwdProto(e.target.value as "tcp" | "udp" | "both")}
+                    >
+                      <option value="tcp">TCP</option>
+                      <option value="udp">UDP</option>
+                      <option value="both">TCP + UDP</option>
+                    </select>
+                  </div>
+                  <button type="submit" className="btn btn-primary" style={{ height: 38 }}>
+                    <Plus size={15} />
+                    <span>{t.addForwards}</span>
+                  </button>
+                </form>
+              </section>
+
+              <section className="glass-card">
+                {!overview?.forwards.length ? (
+                  <p style={{ color: "var(--ink-muted)", margin: 0 }}>{t.noForwards}</p>
+                ) : (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>{t.colPort}</th>
+                          <th>{t.colProto}</th>
+                          <th>{t.colTunnel}</th>
+                          <th>{t.colTarget}</th>
+                          <th>{t.colStatus}</th>
+                          <th className="num-col">{t.colConns}</th>
+                          <th className="num-col">{t.colActions}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {overview.forwards.map((f) => {
+                          const proto = String(f.protocol || "tcp").toLowerCase();
+                          const protoClass = proto === "udp" ? "pill-udp" : proto === "both" ? "pill-both" : "pill-accent";
+                          return (
+                            <tr key={`${f.tunnel}-${f.port}`}>
+                              <td><span className="mono">{f.port}</span></td>
+                              <td>
+                                <span className={`pill ${protoClass} mono`}>
+                                  {proto === "both" ? "TCP+UDP" : proto.toUpperCase()}
+                                </span>
+                              </td>
+                              <td>{f.tunnel}</td>
+                              <td><span className="mono">{f.remote}</span></td>
+                              <td>
+                                <span className={`pill ${f.active ? "pill-positive" : "pill-negative"}`}>
+                                  <span className="dot" />
+                                  {f.active ? t.stateActive : t.stateInactive}
+                                </span>
+                              </td>
+                              <td className="num-col"><span className="num">{f.connections ?? 0}</span></td>
+                              <td className="num-col">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-danger"
+                                  onClick={() => handleRemoveForward(f.tunnel, f.port)}
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
+          {/* DNS MANAGER TAB */}
+          {tab === "dns" && (
+            <>
+              <div className="page-header">
+                <div>
+                  <h1 className="page-title">{t.dnsTitle}</h1>
+                </div>
+                <button type="button" className="btn btn-primary" onClick={handleScanDns} disabled={dnsScanning}>
+                  <RefreshCw size={14} />
+                  <span>{dnsScanning ? t.scanningDns : t.scanApplyDns}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-3">
+                <div className="glass-card">
+                  <div className="kpi-label">System DNS</div>
+                  <div className="kpi-value mono" style={{ fontSize: 20, marginTop: 6 }}>
+                    {dnsStatus?.system_dns || "-"}
+                  </div>
+                </div>
+                <div className="glass-card">
+                  <div className="kpi-label">Saved Best DNS</div>
+                  <div className="kpi-value mono" style={{ fontSize: 20, marginTop: 6 }}>
+                    {dnsStatus?.saved_dns || "-"}
+                  </div>
+                  <div className="kpi-sub">{dnsStatus?.saved_dns_name || "-"}</div>
+                </div>
+                <div className="glass-card">
+                  <div className="kpi-label">Auto-Check Cron</div>
+                  <div style={{ marginTop: 8 }}>
+                    <span className={`pill ${dnsStatus?.cron_enabled ? "pill-positive" : "pill-neutral"}`}>
+                      {dnsStatus?.cron_schedule || "Disabled"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <section className="glass-card">
+                <div className="grid grid-2" style={{ alignItems: "end" }}>
+                  <div className="field">
+                    <label className="field-label">Custom DNS IPv4</label>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input mono"
+                        value={customDnsIp}
+                        onChange={(e) => setCustomDnsIp(e.target.value)}
+                        placeholder="1.1.1.1"
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => customDnsIp && handleApplyDns(customDnsIp, "Custom")}
+                      >
+                        {t.apply}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Auto-Check Interval (1-24 hours)</label>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={1}
+                        max={24}
+                        value={dnsCronHours}
+                        onChange={(e) => setDnsCronHours(Number(e.target.value))}
+                      />
+                      <button type="button" className="btn btn-primary" onClick={() => handleCron("dns", true, dnsCronHours)}>
+                        Enable
+                      </button>
+                      <button type="button" className="btn btn-danger" onClick={() => handleCron("dns", false, dnsCronHours)}>
+                        Disable
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {dnsResults.length > 0 && (
+                <section className="glass-card">
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Provider</th>
+                          <th>IP</th>
+                          <th className="num-col">Avg Score</th>
+                          <th className="num-col">chatgpt.com</th>
+                          <th className="num-col">one.one.one.one</th>
+                          <th className="num-col">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {dnsResults.map((r) => (
+                          <tr key={r.ip}>
+                            <td>{r.name}</td>
+                            <td className="mono">{r.ip}</td>
+                            <td className="num-col num">{r.score_ms} ms</td>
+                            <td className="num-col num">{r.latency1_ms} ms</td>
+                            <td className="num-col num">{r.latency2_ms} ms</td>
+                            <td className="num-col">
+                              <button type="button" className="btn btn-sm" onClick={() => handleApplyDns(r.ip, r.name)}>
+                                {t.apply}
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+
+          {/* SYSTEM, WATCHDOG & CRON TAB */}
+          {tab === "system" && (
+            <>
+              <div className="page-header">
+                <h1 className="page-title">{t.navSystem}</h1>
+              </div>
+
+              <div className="grid grid-2">
+                <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <Shield size={17} />
+                      <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.watchdogTitle}</h2>
+                    </div>
+                    <span className={`pill ${overview?.services.watchdog === "active" ? "pill-positive" : "pill-neutral"}`}>
+                      {overview?.services.watchdog || "inactive"}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button type="button" className="btn btn-primary" onClick={() => handleWatchdog("start")}>
+                      Start & Enable
+                    </button>
+                    <button type="button" className="btn" onClick={() => handleWatchdog("restart")}>
+                      Restart
+                    </button>
+                    <button type="button" className="btn btn-danger" onClick={() => handleWatchdog("stop")}>
+                      Stop & Disable
+                    </button>
+                  </div>
+                </section>
+
+                <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Cpu size={17} />
+                    <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.tcpOptTitle}</h2>
+                  </div>
+                  <button type="button" className="btn btn-primary" style={{ alignSelf: "flex-start" }} onClick={handleTcpOptimize}>
+                    {t.applyTcpOpt}
+                  </button>
+                  {tcpOutput && <pre className="log-view">{tcpOutput}</pre>}
+                </section>
+              </div>
+
+              <section className="glass-card">
+                <h2 style={{ margin: "0 0 14px", fontSize: 15, fontWeight: 600 }}>{t.cronTitle}</h2>
+                <div className="grid grid-2">
+                  <div className="field">
+                    <label className="field-label">
+                      Forward Daemon Auto-Restart (minutes) —{" "}
+                      <span className="mono">{overview?.cron.forward.schedule || "Disabled"}</span>
+                    </label>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={1}
+                        max={1440}
+                        value={fwdCronMin}
+                        onChange={(e) => setFwdCronMin(Number(e.target.value))}
+                      />
+                      <button type="button" className="btn btn-primary" onClick={() => handleCron("forward", true, fwdCronMin)}>
+                        Enable
+                      </button>
+                      <button type="button" className="btn btn-danger" onClick={() => handleCron("forward", false, fwdCronMin)}>
+                        Disable
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label className="field-label">
+                      EasyTier Tunnels Auto-Restart (minutes) —{" "}
+                      <span className="mono">{overview?.cron.easytier.schedule || "Disabled"}</span>
+                    </label>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={1}
+                        max={1440}
+                        value={etCronMin}
+                        onChange={(e) => setEtCronMin(Number(e.target.value))}
+                      />
+                      <button type="button" className="btn btn-primary" onClick={() => handleCron("easytier", true, etCronMin)}>
+                        Enable
+                      </button>
+                      <button type="button" className="btn btn-danger" onClick={() => handleCron("easytier", false, etCronMin)}>
+                        Disable
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* LOGS & SETTINGS TAB */}
+          {tab === "logs" && (
+            <>
+              <div className="page-header">
+                <h1 className="page-title">{t.navLogs}</h1>
+              </div>
+
+              <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div className="page-header">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Server size={16} />
+                    <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.logsTitle}</h2>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <select
+                      className="select mono"
+                      style={{ width: "auto", minWidth: 240 }}
+                      value={logService}
+                      onChange={(e) => {
+                        setLogService(e.target.value);
+                        refreshLogs(e.target.value);
+                      }}
+                    >
+                      {availableServices.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                    <button type="button" className="btn" onClick={() => refreshLogs()}>
+                      <RefreshCw size={14} />
+                    </button>
+                  </div>
+                </div>
+                <pre className="log-view">{logOutput || "No logs available"}</pre>
+              </section>
+
+              <div className="grid grid-2">
+                <section className="glass-card">
+                  <h2 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 600 }}>{t.changePasswordTitle}</h2>
+                  <form onSubmit={handleChangePassword} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div className="field">
+                      <label className="field-label">Current Password</label>
+                      <input className="input" type="password" value={curPw} onChange={(e) => setCurPw(e.target.value)} required />
+                    </div>
+                    <div className="field">
+                      <label className="field-label">New Password</label>
+                      <input className="input" type="password" minLength={4} value={newPw} onChange={(e) => setNewPw(e.target.value)} required />
+                    </div>
+                    <button type="submit" className="btn btn-primary" style={{ alignSelf: "flex-start" }}>
+                      {t.save}
+                    </button>
+                  </form>
+                </section>
+
+                <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <h2 style={{ margin: "0 0 4px", fontSize: 15, fontWeight: 600 }}>{t.cliRefTitle}</h2>
+                  {[
+                    "sudo vortexl2 status --json",
+                    "sudo vortexl2 list --json",
+                    "sudo vortexl2 restart all",
+                    "sudo vortexl2 monitor",
+                    "sudo vortexl2 web --port 8080",
+                  ].map((cmd) => (
+                    <div
+                      key={cmd}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "8px 10px",
+                        borderRadius: 10,
+                        background: "rgba(12, 10, 22, 0.65)",
+                        border: "1px solid var(--glass-border)",
+                      }}
+                    >
+                      <code className="mono" style={{ fontSize: 12, overflowWrap: "anywhere" }}>
+                        {cmd}
+                      </code>
+                      <button type="button" className="btn btn-sm" onClick={() => handleCopy(cmd)}>
+                        {copiedCmd === cmd ? <Check size={13} /> : <Copy size={13} />}
+                        <span>{copiedCmd === cmd ? t.copied : t.copy}</span>
+                      </button>
+                    </div>
+                  ))}
+                </section>
+              </div>
+            </>
+          )}
+        </main>
+      </div>
+
+      <TunnelModal
+        open={tunnelModalOpen}
+        mode={overview?.tunnel_mode || "l2tpv3"}
+        editTunnel={editTunnelObj}
+        lang={lang}
+        onClose={() => setTunnelModalOpen(false)}
+        onSaved={(msg) => {
+          pushToast("positive", msg);
+          refreshOverview();
+          refreshTunnels();
+        }}
+        onError={(msg) => pushToast("negative", msg)}
+      />
+
+      {deleteTarget && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="glass-card-strong modal-panel" style={{ maxWidth: 440 }}>
+            <h2 className="page-title" style={{ fontSize: 18, marginBottom: 8 }}>{t.confirmDeleteTitle}</h2>
+            <p style={{ color: "var(--ink-secondary)", margin: "0 0 18px" }}>
+              {t.confirmDeleteBody} <strong className="mono">{deleteTarget}</strong>
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+              <button type="button" className="btn" onClick={() => setDeleteTarget(null)}>
+                {t.cancel}
+              </button>
+              <button type="button" className="btn btn-danger" onClick={handleConfirmDelete}>
+                {t.delete} {deleteTarget}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="toast-stack" aria-live="polite">
+        {toasts.map((toast) => (
+          <div
+            key={toast.id}
+            className={`glass-card-strong toast ${toast.kind === "positive" ? "pill-positive" : "pill-negative"}`}
+          >
+            <span>{toast.text}</span>
+            <button
+              type="button"
+              className="btn btn-icon btn-sm"
+              style={{ width: 24, height: 24 }}
+              onClick={() => setToasts((prev) => prev.filter((x) => x.id !== toast.id))}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default App;

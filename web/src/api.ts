@@ -1,0 +1,99 @@
+export interface TunnelTelemetry {
+  name: string;
+  interface: string;
+  local_ip: string;
+  remote_ip: string;
+  running: boolean;
+  reachable: boolean;
+  status: string;
+  latency_ms: number | null;
+  rx_rate: string;
+  tx_rate: string;
+  rx_mbps: number;
+  tx_mbps: number;
+  rx_bytes: number;
+  tx_bytes: number;
+}
+
+export interface ForwardItem {
+  port: number;
+  protocol?: string;
+  tunnel: string;
+  remote: string;
+  active: boolean;
+  status_str?: string;
+  connections?: number;
+}
+
+export interface OverviewResponse {
+  version: string;
+  tunnel_mode: "l2tpv3" | "easytier";
+  forward_mode: "none" | "haproxy" | "socat" | "nftables";
+  timestamp: string;
+  local_public_ip: string | null;
+  tunnels: TunnelTelemetry[];
+  forwards: ForwardItem[];
+  services: {
+    tunnel: string;
+    forward_daemon: string;
+    watchdog: string;
+    haproxy: string;
+  };
+  cron: {
+    forward: { enabled: boolean; schedule: string };
+    easytier: { enabled: boolean; schedule: string };
+    dns: { enabled: boolean; schedule: string };
+  };
+}
+
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+    ...init,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export function copyToClipboard(text: string): boolean {
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).catch(() => {});
+    return true;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(1)} ${units[idx]}`;
+}

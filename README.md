@@ -11,11 +11,12 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.2.0
+                                    v4.3.0
 ```
 
 ## ✨ Features
 
+- 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Bilingual EN/FA (RTL) responsive web UI with real-time throughput chart, tunnel CRUD, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
 - 🔧 **Interactive Rich TUI** with live mode switching (`L2TPv3 ↔ EasyTier`) and **Edit Tunnel** support
 - 📊 **Live Monitor (`rich.live`)**: Real-time RX/TX Mbps throughput, ping latency, total traffic, and active port connections
 - 🤖 **Non-Interactive CLI**: `vortexl2 status --json`, `vortexl2 list --json`, `vortexl2 restart [name|all|forwards]`, `vortexl2 monitor`
@@ -45,13 +46,14 @@ During installation, choose:
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.2.0
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.3.0
 ```
 
 ## 🚀 Quick Start
 
 ```bash
 sudo vortexl2                 # Interactive TUI panel
+sudo vortexl2 web --port 8080 # Start Liquid Glass Web Panel
 sudo vortexl2 status --json   # Machine-readable status
 sudo vortexl2 list --json     # List tunnels as JSON
 sudo vortexl2 restart all     # Restart all active tunnels

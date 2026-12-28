@@ -7,3 +7,5 @@ venv/
 *.egg-info/
 dist/
 build/
+web/node_modules/
+web/.vite/
