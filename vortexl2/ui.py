@@ -171,11 +171,12 @@ def show_main_menu() -> str:
         ("3", "Edit Tunnel"),
         ("4", "Delete Tunnel"),
         ("5", "List Tunnels"),
-        ("6", "Port Forwards (TCP/UDP)"),
-        ("7", "Health & Watchdog"),
-        ("8", "DNS Manager"),
-        ("9", "Switch Mode (L2TPv3 ↔ EasyTier)"),
-        ("10", "View Logs"),
+        ("6", "Live Monitor (Real-Time)"),
+        ("7", "Port Forwards (TCP/UDP)"),
+        ("8", "Health & Watchdog"),
+        ("9", "DNS Manager"),
+        ("10", "Switch Mode (L2TPv3 ↔ EasyTier)"),
+        ("11", "View Logs"),
         ("0", "Exit"),
     ]
 
