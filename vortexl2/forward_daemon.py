@@ -31,11 +31,12 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 from vortexl2.forward import get_forward_manager, get_forward_mode
+from vortexl2.nft_manager import NftablesManager
 from vortexl2.socat_manager import SocatManager
 
 
 class ForwardDaemon:
-    """Manages HAProxy/Socat port forwarding."""
+    """Manages HAProxy/Socat/nftables port forwarding."""
 
     def __init__(self):
         self.forward_manager = None
@@ -50,17 +51,24 @@ class ForwardDaemon:
             logger.info("Port forwarding is DISABLED. Use 'sudo vortexl2' to enable.")
             subprocess.run(["systemctl", "stop", "haproxy"], capture_output=True)
             await SocatManager().stop_all_forwards()
+            await NftablesManager().stop_all_forwards()
             self.forward_manager = None
             return
 
         if mode == "haproxy":
             logger.info("Starting HAProxy-based port forwarding")
             await SocatManager().stop_all_forwards()
+            await NftablesManager().stop_all_forwards()
             result = subprocess.run(["systemctl", "start", "haproxy"], capture_output=True, text=True)
             if result.returncode != 0:
                 logger.warning(f"Could not start HAProxy: {result.stderr}")
         elif mode == "socat":
             logger.info("Starting Socat-based port forwarding")
+            subprocess.run(["systemctl", "stop", "haproxy"], capture_output=True)
+            await NftablesManager().stop_all_forwards()
+            await SocatManager().stop_all_forwards()
+        elif mode == "nftables":
+            logger.info("Starting nftables-based port forwarding")
             subprocess.run(["systemctl", "stop", "haproxy"], capture_output=True)
             await SocatManager().stop_all_forwards()
 

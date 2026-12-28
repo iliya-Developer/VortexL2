@@ -191,10 +191,12 @@ backend backend_{safe_name}_{port}
                 return tunnel.name
         return None
 
-    def create_forward(self, port: int) -> Tuple[bool, str]:
-        """Add a single port forward."""
+    def create_forward(self, port: int, protocol: str = "tcp") -> Tuple[bool, str]:
+        """Add a single TCP port forward."""
         if not self.config:
             return False, "No tunnel configuration provided"
+        if protocol != "tcp":
+            return False, "HAProxy only supports TCP. Switch forward mode to 'nftables' or 'socat' for UDP."
         if not (1 <= int(port) <= 65535):
             return False, f"Invalid port: {port}"
         if port in self.config.forwarded_ports:
@@ -268,10 +270,12 @@ backend backend_{safe_name}_{port}
         except Exception as e:
             return False, f"Error during validate_and_reload: {e}"
 
-    def add_multiple_forwards(self, ports_str: str) -> Tuple[bool, str]:
-        """Add multiple port forwards in a single HAProxy config write + reload."""
+    def add_multiple_forwards(self, ports_str: str, protocol: str = "tcp") -> Tuple[bool, str]:
+        """Add multiple TCP port forwards in a single HAProxy config write + reload."""
         if not self.config:
             return False, "No tunnel configuration provided"
+        if protocol != "tcp":
+            return False, "HAProxy only supports TCP. Switch forward mode to 'nftables' or 'socat' for UDP."
 
         try:
             ports = parse_ports_spec(ports_str)
@@ -358,8 +362,10 @@ backend backend_{safe_name}_{port}
             if not remote_ip:
                 continue
             for port in tunnel.forwarded_ports:
+                proto = tunnel.get_port_protocol(port) if hasattr(tunnel, "get_port_protocol") else "tcp"
                 forwards.append({
                     "port": port,
+                    "protocol": proto,
                     "tunnel": tunnel.name,
                     "remote": f"{remote_ip}:{port}",
                     "active": self._is_port_listening(port),

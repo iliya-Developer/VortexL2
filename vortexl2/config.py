@@ -32,7 +32,7 @@ def validate_tunnel_name(name: str) -> str:
 class GlobalConfig:
     """Global configuration for VortexL2 (forward mode, tunnel mode, etc.)."""
 
-    VALID_FORWARD_MODES = ["none", "haproxy", "socat"]
+    VALID_FORWARD_MODES = ["none", "haproxy", "socat", "nftables"]
     VALID_TUNNEL_MODES = ["l2tpv3", "easytier"]
 
     def __init__(self):
@@ -108,6 +108,7 @@ class TunnelConfig:
         "peer_session_id": 20,
         "interface_index": 0,
         "forwarded_ports": [],
+        "port_protocols": {},
         "encap_type": "ip",      # "ip" or "udp"
         "udp_port": 55555,       # Only used when encap_type == "udp"
     }
@@ -271,6 +272,27 @@ class TunnelConfig:
         self._save()
 
     @property
+    def port_protocols(self) -> Dict[int, str]:
+        raw = self._config.get("port_protocols") or {}
+        return {int(k): str(v) for k, v in raw.items()}
+
+    @port_protocols.setter
+    def port_protocols(self, value: Dict[int, str]) -> None:
+        self._config["port_protocols"] = {int(k): str(v) for k, v in value.items()}
+        self._save()
+
+    def get_port_protocol(self, port: int) -> str:
+        proto = self.port_protocols.get(int(port), "tcp")
+        return proto if proto in ("tcp", "udp", "both") else "tcp"
+
+    def set_port_protocol(self, port: int, protocol: str) -> None:
+        if protocol not in ("tcp", "udp", "both"):
+            raise ValueError(f"Invalid protocol: {protocol}")
+        protos = self.port_protocols
+        protos[int(port)] = protocol
+        self.port_protocols = protos
+
+    @property
     def encap_type(self) -> str:
         """Get encapsulation type: 'ip' or 'udp'."""
         return self._config.get("encap_type", "ip")
@@ -305,14 +327,17 @@ class TunnelConfig:
             "peer_session_id": self.peer_session_id,
         }
 
-    def add_port(self, port: int) -> None:
-        """Add a port to forwarded ports list."""
+    def add_port(self, port: int, protocol: str = "tcp") -> None:
+        """Add a port to forwarded ports list with protocol ('tcp', 'udp', or 'both')."""
         if not (1 <= int(port) <= 65535):
             raise ValueError(f"Invalid port: {port}")
+        if protocol not in ("tcp", "udp", "both"):
+            raise ValueError(f"Invalid protocol: {protocol}")
         ports = self.forwarded_ports
         if port not in ports:
             ports.append(port)
             self.forwarded_ports = ports
+        self.set_port_protocol(port, protocol)
 
     def remove_port(self, port: int) -> None:
         """Remove a port from forwarded ports list."""
@@ -320,6 +345,10 @@ class TunnelConfig:
         if port in ports:
             ports.remove(port)
             self.forwarded_ports = ports
+        protos = self.port_protocols
+        if int(port) in protos:
+            del protos[int(port)]
+            self.port_protocols = protos
 
     def is_configured(self) -> bool:
         """Check if basic configuration is complete."""

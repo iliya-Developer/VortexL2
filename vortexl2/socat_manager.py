@@ -1,9 +1,10 @@
 """
 VortexL2 Socat Port Forwarding Manager
 
-Manages simple TCP port forwarding using socat.
-Each port gets its own systemd service (vortexl2-socat-<port>).
-Compatible with HAProxyManager interface.
+Manages TCP and UDP port forwarding using socat.
+Each port/protocol gets its own systemd service:
+- TCP: vortexl2-socat-<port>.service
+- UDP: vortexl2-socat-udp-<port>.service
 """
 
 import asyncio
@@ -38,7 +39,7 @@ def run_command(cmd) -> Tuple[bool, str, str]:
 
 
 class SocatManager:
-    """Manages socat-based port forwarding."""
+    """Manages socat-based TCP and UDP port forwarding."""
 
     def __init__(self, config=None):
         self.config = config
@@ -47,22 +48,23 @@ class SocatManager:
         return shutil.which("socat")
 
     def check_socat_installed(self) -> bool:
-        """Check if socat is installed."""
         return self._socat_bin() is not None
 
-    def _is_port_listening(self, port: int) -> bool:
-        """Check if a TCP port is listening using ss (with netstat fallback)."""
+    def _is_port_listening(self, port: int, proto: str = "tcp") -> bool:
+        """Check if a TCP or UDP port is listening using ss (with netstat fallback)."""
         port_re = re.compile(rf"(?:^|\s)(?:\*|0\.0\.0\.0|\[::\]|[\d.]+|\[[^\]]+\]):{int(port)}(?:\s|$)")
-        ok, stdout, _ = run_command(["ss", "-tlnH"])
+        ss_flag = "-ulnH" if proto == "udp" else "-tlnH"
+        ns_flag = "-uln" if proto == "udp" else "-tln"
+
+        ok, stdout, _ = run_command(["ss", ss_flag])
         if ok:
             return any(port_re.search(line) for line in stdout.splitlines())
-        ok, stdout, _ = run_command(["netstat", "-tln"])
+        ok, stdout, _ = run_command(["netstat", ns_flag])
         if ok:
             return any(port_re.search(line) for line in stdout.splitlines())
         return False
 
     def _get_port_process(self, port: int) -> Optional[str]:
-        """Get process using the port."""
         ok, stdout, _ = run_command(["lsof", "-i", f":{int(port)}", "-t"])
         if ok and stdout.strip():
             pid = stdout.strip().splitlines()[0]
@@ -71,25 +73,34 @@ class SocatManager:
             return f"{proc_name} (PID: {pid})" if proc_name else f"PID: {pid}"
         return None
 
-    def _get_service_name(self, port: int) -> str:
+    def _get_service_name(self, port: int, proto: str = "tcp") -> str:
+        if proto == "udp":
+            return f"vortexl2-socat-udp-{int(port)}"
         return f"vortexl2-socat-{int(port)}"
 
-    def _get_service_path(self, port: int) -> str:
-        return f"/etc/systemd/system/{self._get_service_name(port)}.service"
+    def _get_service_path(self, port: int, proto: str = "tcp") -> str:
+        return f"/etc/systemd/system/{self._get_service_name(port, proto)}.service"
 
-    def _create_service_file(self, local_port: int, remote_ip: str, remote_port: int) -> Tuple[bool, str]:
-        """Create systemd service file for socat port forward."""
+    def _create_service_file(self, local_port: int, remote_ip: str, remote_port: int, proto: str = "tcp") -> Tuple[bool, str]:
         socat_bin = self._socat_bin() or "/usr/bin/socat"
-        service_name = self._get_service_name(local_port)
+        service_name = self._get_service_name(local_port, proto)
         wants_line = "Wants=vortexl2-tunnel.service\n" if GlobalConfig().tunnel_mode == "l2tpv3" else ""
 
-        socat_cmd = (
-            f"{socat_bin} "
-            f"TCP-LISTEN:{local_port},fork,reuseaddr,keepalive,tcp-keepidle=60,tcp-keepintvl=10,tcp-keepcnt=3 "
-            f"TCP:{remote_ip}:{remote_port},keepalive,tcp-keepidle=60,tcp-keepintvl=10,tcp-keepcnt=3"
-        )
+        if proto == "udp":
+            socat_cmd = (
+                f"{socat_bin} "
+                f"UDP-LISTEN:{local_port},fork,reuseaddr "
+                f"UDP:{remote_ip}:{remote_port}"
+            )
+        else:
+            socat_cmd = (
+                f"{socat_bin} "
+                f"TCP-LISTEN:{local_port},fork,reuseaddr,keepalive,tcp-keepidle=60,tcp-keepintvl=10,tcp-keepcnt=3 "
+                f"TCP:{remote_ip}:{remote_port},keepalive,tcp-keepidle=60,tcp-keepintvl=10,tcp-keepcnt=3"
+            )
+
         service_content = f"""[Unit]
-Description=VortexL2 Socat Port Forward {local_port}
+Description=VortexL2 Socat {proto.upper()} Port Forward {local_port}
 After=network.target
 {wants_line}
 [Service]
@@ -106,28 +117,24 @@ StandardError=journal
 WantedBy=multi-user.target
 """
         try:
-            with open(self._get_service_path(local_port), "w") as f:
+            with open(self._get_service_path(local_port, proto), "w") as f:
                 f.write(service_content)
             return True, f"Service file created: {service_name}"
         except Exception as e:
             return False, f"Failed to create service file: {e}"
 
-    def _remove_service_file(self, port: int) -> None:
-        service_path = self._get_service_path(port)
+    def _remove_service_file(self, port: int, proto: str = "tcp") -> None:
+        service_path = self._get_service_path(port, proto)
         if os.path.exists(service_path):
             os.remove(service_path)
 
-    def start_forward(self, local_port: int, remote_ip: str, remote_port: int) -> Tuple[bool, str]:
-        """Start socat forward for a single port using systemd service."""
-        if not self.check_socat_installed():
-            return False, "socat is not installed. Install with: apt-get install socat"
-
-        if self._is_port_listening(local_port):
+    def _start_single_proto(self, local_port: int, remote_ip: str, remote_port: int, proto: str) -> Tuple[bool, str]:
+        if self._is_port_listening(local_port, proto):
             proc = self._get_port_process(local_port)
-            return False, f"Port {local_port} is already in use by: {proc or 'unknown process'}"
+            return False, f"{proto.upper()} port {local_port} is already in use by: {proc or 'unknown process'}"
 
-        service_name = self._get_service_name(local_port)
-        success, msg = self._create_service_file(local_port, remote_ip, remote_port)
+        service_name = self._get_service_name(local_port, proto)
+        success, msg = self._create_service_file(local_port, remote_ip, remote_port, proto)
         if not success:
             return False, msg
 
@@ -136,43 +143,66 @@ WantedBy=multi-user.target
         success, _, stderr = run_command(["systemctl", "start", service_name])
 
         if not success:
-            self._remove_service_file(local_port)
+            self._remove_service_file(local_port, proto)
             run_command(["systemctl", "daemon-reload"])
-            return False, f"Failed to start service: {stderr}"
+            return False, f"Failed to start {proto.upper()} service: {stderr}"
 
         for _ in range(6):
-            time.sleep(0.5)
-            if self._is_port_listening(local_port):
-                return True, f"Socat forward started: {local_port} → {remote_ip}:{remote_port}"
+            time.sleep(0.4)
+            if self._is_port_listening(local_port, proto):
+                return True, f"Socat {proto.upper()} forward started: {local_port} → {remote_ip}:{remote_port}"
 
         _, status_out, _ = run_command(["systemctl", "is-active", service_name])
         if status_out.strip() == "active":
-            return True, f"Socat forward started: {local_port} → {remote_ip}:{remote_port}"
+            return True, f"Socat {proto.upper()} forward started: {local_port} → {remote_ip}:{remote_port}"
 
         run_command(["systemctl", "stop", service_name])
         run_command(["systemctl", "disable", service_name])
-        self._remove_service_file(local_port)
+        self._remove_service_file(local_port, proto)
         run_command(["systemctl", "daemon-reload"])
-        return False, f"Socat service started but port not listening. Status: {status_out.strip()[:200] or 'unknown'}"
+        return False, f"Socat {proto.upper()} service started but port not listening. Status: {status_out.strip()[:200] or 'unknown'}"
+
+    def start_forward(self, local_port: int, remote_ip: str, remote_port: int, protocol: str = "tcp") -> Tuple[bool, str]:
+        if not self.check_socat_installed():
+            return False, "socat is not installed. Install with: apt-get install socat"
+        if protocol not in ("tcp", "udp", "both"):
+            return False, f"Invalid protocol: {protocol}"
+
+        protos = ["tcp", "udp"] if protocol == "both" else [protocol]
+        started = []
+        for p in protos:
+            ok, msg = self._start_single_proto(local_port, remote_ip, remote_port, p)
+            if not ok:
+                for sp in started:
+                    self._stop_single_proto(local_port, sp)
+                return False, msg
+            started.append(p)
+        return True, f"Socat {protocol.upper()} forward started: {local_port} → {remote_ip}:{remote_port}"
+
+    def _stop_single_proto(self, local_port: int, proto: str) -> Tuple[bool, str]:
+        service_name = self._get_service_name(local_port, proto)
+        run_command(["systemctl", "stop", service_name])
+        run_command(["systemctl", "disable", service_name])
+        self._remove_service_file(local_port, proto)
+        run_command(["systemctl", "daemon-reload"])
+
+        time.sleep(0.2)
+        if not self._is_port_listening(local_port, proto):
+            return True, f"Stopped socat {proto.upper()} forward on port {local_port}"
+
+        listen_tok = "UDP-LISTEN" if proto == "udp" else "TCP-LISTEN"
+        run_command(["pkill", "-f", f"socat.*{listen_tok}:{int(local_port)}(,|$)"])
+        time.sleep(0.2)
+        if not self._is_port_listening(local_port, proto):
+            return True, f"Stopped socat {proto.upper()} forward on port {local_port} (forced)"
+        return False, f"Failed to stop socat {proto.upper()} on port {local_port}"
 
     def stop_forward(self, local_port: int) -> Tuple[bool, str]:
-        """Stop socat forward for a specific port."""
-        service_name = self._get_service_name(local_port)
-
-        run_command(["systemctl", "stop", service_name])
-        run_command(["systemctl", "disable", service_name])
-        self._remove_service_file(local_port)
-        run_command(["systemctl", "daemon-reload"])
-
-        time.sleep(0.3)
-        if not self._is_port_listening(local_port):
+        ok_tcp, msg_tcp = self._stop_single_proto(local_port, "tcp")
+        ok_udp, msg_udp = self._stop_single_proto(local_port, "udp")
+        if ok_tcp and ok_udp:
             return True, f"Stopped socat forward on port {local_port}"
-
-        run_command(["pkill", "-f", f"socat.*TCP-LISTEN:{int(local_port)}(,|$)"])
-        time.sleep(0.3)
-        if not self._is_port_listening(local_port):
-            return True, f"Stopped socat forward on port {local_port} (forced)"
-        return False, f"Failed to stop socat on port {local_port}"
+        return False, f"{msg_tcp}; {msg_udp}"
 
     def _port_used_by_other_tunnel(self, port: int) -> Optional[str]:
         for tunnel in get_active_mode_tunnels():
@@ -182,12 +212,13 @@ WantedBy=multi-user.target
                 return tunnel.name
         return None
 
-    def create_forward(self, port: int) -> Tuple[bool, str]:
-        """Add a port forward."""
+    def create_forward(self, port: int, protocol: str = "tcp") -> Tuple[bool, str]:
         if not self.config:
             return False, "No tunnel configuration provided"
         if not (1 <= int(port) <= 65535):
             return False, f"Invalid port: {port}"
+        if protocol not in ("tcp", "udp", "both"):
+            return False, f"Invalid protocol: {protocol}"
         if port in self.config.forwarded_ports:
             return False, f"Port {port} already in forwarded list"
 
@@ -199,15 +230,14 @@ WantedBy=multi-user.target
         if not remote_ip:
             return False, "Remote forward IP not configured for this tunnel"
 
-        success, msg = self.start_forward(port, remote_ip, port)
+        success, msg = self.start_forward(port, remote_ip, port, protocol=protocol)
         if not success:
             return False, msg
 
-        self.config.add_port(port)
-        return True, f"Port forward for {port} started (socat)"
+        self.config.add_port(port, protocol=protocol)
+        return True, f"Port forward for {port} ({protocol.upper()}) started (socat)"
 
     def remove_forward(self, port: int) -> Tuple[bool, str]:
-        """Remove a port forward."""
         if not self.config:
             return False, "No tunnel configuration provided"
         if port not in self.config.forwarded_ports:
@@ -220,8 +250,7 @@ WantedBy=multi-user.target
         self.config.remove_port(port)
         return True, f"Port forward {port} removed"
 
-    def add_multiple_forwards(self, ports_str: str) -> Tuple[bool, str]:
-        """Add multiple forwards."""
+    def add_multiple_forwards(self, ports_str: str, protocol: str = "tcp") -> Tuple[bool, str]:
         if not self.config:
             return False, "No tunnel configuration provided"
         try:
@@ -232,7 +261,7 @@ WantedBy=multi-user.target
         results = []
         ok_count = 0
         for port in ports:
-            success, msg = self.create_forward(port)
+            success, msg = self.create_forward(port, protocol=protocol)
             if success:
                 ok_count += 1
                 results.append(f"✓ {msg}")
@@ -242,7 +271,6 @@ WantedBy=multi-user.target
         return ok_count > 0, "\n".join(results)
 
     def remove_multiple_forwards(self, ports_str: str) -> Tuple[bool, str]:
-        """Remove multiple forwards."""
         if not self.config:
             return False, "No tunnel configuration provided"
         try:
@@ -264,23 +292,22 @@ WantedBy=multi-user.target
         return ok_count > 0, "\n".join(results)
 
     def list_forwards(self) -> List[Dict]:
-        """List all configured port forwards from active-mode tunnels."""
         forwards = []
         for tunnel in get_active_mode_tunnels():
             remote_ip = getattr(tunnel, "remote_forward_ip", None)
             if not remote_ip:
                 continue
             for port in tunnel.forwarded_ports:
-                active = self._is_port_listening(port)
-                proc = self._get_port_process(port) if active else None
-                is_socat = bool(proc and "socat" in proc)
-                status_str = "Active (Socat)" if is_socat and active else ("Active (Other)" if active else "Stopped")
+                proto = tunnel.get_port_protocol(port) if hasattr(tunnel, "get_port_protocol") else "tcp"
+                protos = ["tcp", "udp"] if proto == "both" else [proto]
+                active = all(self._is_port_listening(port, p) for p in protos)
+                status_str = f"Active ({proto.upper()})" if active else "Stopped"
                 forwards.append({
                     "port": port,
+                    "protocol": proto,
                     "tunnel": tunnel.name,
                     "remote": f"{remote_ip}:{port}",
                     "active": active,
-                    "process": proc,
                     "status_str": status_str,
                     "active_sessions": 0,
                     "stats": {},
@@ -288,13 +315,11 @@ WantedBy=multi-user.target
         return forwards
 
     def validate_and_reload(self) -> Tuple[bool, str]:
-        """Validate socat availability and restart configured forwards."""
         if not self.check_socat_installed():
             return False, "socat is not installed"
         return True, "Socat config valid (managed per service)"
 
     async def start_all_forwards(self) -> Tuple[bool, str]:
-        """Start all configured forwards for active-mode tunnels."""
         tunnels = get_active_mode_tunnels()
         count = 0
         errors = []
@@ -309,7 +334,8 @@ WantedBy=multi-user.target
                     errors.append(f"{port}: duplicate port across tunnels")
                     continue
                 seen_ports.add(port)
-                success, msg = self.start_forward(port, remote_ip, port)
+                proto = tunnel.get_port_protocol(port) if hasattr(tunnel, "get_port_protocol") else "tcp"
+                success, msg = self.start_forward(port, remote_ip, port, protocol=proto)
                 if success:
                     count += 1
                 else:
@@ -320,7 +346,6 @@ WantedBy=multi-user.target
         return True, f"Started {count} socat forwards"
 
     async def stop_all_forwards(self) -> Tuple[bool, str]:
-        """Stop only VortexL2-managed socat systemd services (never unrelated socat processes)."""
         stopped_count = 0
         service_files = glob.glob("/etc/systemd/system/vortexl2-socat-*.service")
 
@@ -347,7 +372,6 @@ WantedBy=multi-user.target
 
 
 def stop_all_socat() -> Tuple[bool, str]:
-    """Convenience function to stop all VortexL2 socat forwards synchronously."""
     try:
         loop = asyncio.get_running_loop()
         if loop.is_running():
