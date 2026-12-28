@@ -5,7 +5,7 @@
 #
 # Usage:
 #   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh)
-#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.0.0
+#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.3.1
 #
 
 set -e
@@ -32,11 +32,11 @@ cat << 'EOF'
   \ \  / /__  _ __| |_ _____  _| |      ) |
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
-     \/ \___/|_|   \__\\___/_/\_\______|____|
+     \/ \___/|_|   \__\___/_/\_\______|____|
 EOF
 echo -e "${NC}"
-echo -e "${GREEN}VortexL2 Installer${NC}"
-echo -e "${CYAN}L2TPv3 & EasyTier Tunnel Manager${NC}"
+echo -e "${GREEN}VortexL2 All-in-One Installer${NC}"
+echo -e "${CYAN}L2TPv3 + EasyTier + Web Panel + Port Forwarding${NC}"
 echo ""
 
 if [ "$EUID" -ne 0 ]; then
@@ -49,32 +49,14 @@ if ! command -v apt-get &> /dev/null; then
     exit 1
 fi
 
-# ============================================
-# TUNNEL TYPE SELECTION
-# ============================================
-echo -e "${YELLOW}Select Tunnel Type:${NC}"
-echo -e "  ${CYAN}[1]${NC} L2TPv3  - Traditional L2TP Ethernet tunnel"
-echo -e "  ${CYAN}[2]${NC} EasyTier - Mesh VPN tunnel"
-echo ""
-if [ -t 0 ]; then
-    read -r -p "Enter choice [1/2] (default: 1): " TUNNEL_CHOICE
-elif [ -r /dev/tty ]; then
-    read -r -p "Enter choice [1/2] (default: 1): " TUNNEL_CHOICE < /dev/tty
-else
-    TUNNEL_CHOICE="1"
+# Preserve existing tunnel_mode on upgrade/reinstall (default: l2tpv3)
+TUNNEL_MODE="l2tpv3"
+if [ -f "$CONFIG_DIR/config.yaml" ]; then
+    EXISTING_TUNNEL_MODE=$(grep -E '^tunnel_mode:' "$CONFIG_DIR/config.yaml" | awk '{print $2}' | tr -d '"' | tr -d "'" || true)
+    case "$EXISTING_TUNNEL_MODE" in
+        l2tpv3|easytier) TUNNEL_MODE="$EXISTING_TUNNEL_MODE" ;;
+    esac
 fi
-
-case "$TUNNEL_CHOICE" in
-    2)
-        TUNNEL_MODE="easytier"
-        echo -e "${GREEN}✓ Selected: EasyTier${NC}"
-        ;;
-    *)
-        TUNNEL_MODE="l2tpv3"
-        echo -e "${GREEN}✓ Selected: L2TPv3${NC}"
-        ;;
-esac
-echo ""
 
 # ============================================
 # VERSION CHECK
@@ -91,7 +73,7 @@ get_latest_version() {
     echo "${latest:-}"
 }
 
-version_supports_easytier() {
+version_supports_all_engines() {
     local version="$1"
     if [ "$version" = "main" ]; then
         return 0
@@ -110,11 +92,10 @@ if [ -n "$VERSION" ]; then
         VERSION="v${VERSION}"
     fi
     if check_version_exists "$VERSION"; then
-        if [ "$TUNNEL_MODE" = "easytier" ] && ! version_supports_easytier "$VERSION"; then
-            echo -e "${RED}✗ Error: Version ${VERSION} does not support EasyTier!${NC}"
-            echo -e "${YELLOW}EasyTier requires v4.0.0 or higher. Installing from ${REPO_BRANCH} branch instead...${NC}"
+        if ! version_supports_all_engines "$VERSION"; then
+            echo -e "${YELLOW}Warning: ${VERSION} predates EasyTier/Web Panel support. Installing from ${REPO_BRANCH} branch instead...${NC}"
             DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${REPO_BRANCH}.tar.gz"
-            INSTALL_VERSION="${REPO_BRANCH} (EasyTier)"
+            INSTALL_VERSION="${REPO_BRANCH}"
         else
             echo -e "${GREEN}✓ Version ${VERSION} found!${NC}"
             DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/tags/${VERSION}.tar.gz"
@@ -129,27 +110,14 @@ else
     echo -e "${YELLOW}No version specified. Checking for latest release...${NC}"
     LATEST_VERSION=$(get_latest_version)
 
-    if [ "$TUNNEL_MODE" = "easytier" ]; then
-        if [ -n "$LATEST_VERSION" ] && version_supports_easytier "$LATEST_VERSION"; then
-            echo -e "${GREEN}✓ Latest release: ${LATEST_VERSION}${NC}"
-            DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/tags/${LATEST_VERSION}.tar.gz"
-            INSTALL_VERSION="$LATEST_VERSION"
-        else
-            echo -e "${YELLOW}Latest release (${LATEST_VERSION:-none}) does not support EasyTier.${NC}"
-            echo -e "${YELLOW}Installing from ${REPO_BRANCH} branch (v4.0.0+)...${NC}"
-            DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${REPO_BRANCH}.tar.gz"
-            INSTALL_VERSION="${REPO_BRANCH} (EasyTier)"
-        fi
+    if [ -n "$LATEST_VERSION" ] && version_supports_all_engines "$LATEST_VERSION"; then
+        echo -e "${GREEN}✓ Latest release: ${LATEST_VERSION}${NC}"
+        DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/tags/${LATEST_VERSION}.tar.gz"
+        INSTALL_VERSION="$LATEST_VERSION"
     else
-        if [ -n "$LATEST_VERSION" ]; then
-            echo -e "${GREEN}✓ Latest release: ${LATEST_VERSION}${NC}"
-            DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/tags/${LATEST_VERSION}.tar.gz"
-            INSTALL_VERSION="$LATEST_VERSION"
-        else
-            echo -e "${YELLOW}No releases found. Installing from ${REPO_BRANCH} branch...${NC}"
-            DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${REPO_BRANCH}.tar.gz"
-            INSTALL_VERSION="${REPO_BRANCH}"
-        fi
+        echo -e "${YELLOW}Installing from ${REPO_BRANCH} branch...${NC}"
+        DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${REPO_BRANCH}.tar.gz"
+        INSTALL_VERSION="${REPO_BRANCH}"
     fi
 fi
 
@@ -157,35 +125,30 @@ echo -e "${CYAN}Installing version: ${INSTALL_VERSION}${NC}"
 echo ""
 
 # ============================================
-# INSTALL DEPENDENCIES
+# INSTALL ALL SYSTEM & KERNEL DEPENDENCIES
 # ============================================
-echo -e "${YELLOW}[1/6] Installing system dependencies...${NC}"
+echo -e "${YELLOW}[1/6] Installing system dependencies (HAProxy, Socat, nftables, Python)...${NC}"
 apt-get update -qq
 apt-get install -y -qq python3 python3-pip python3-venv curl haproxy socat nftables iproute2 lsof cron dnsutils
 
-if [ "$TUNNEL_MODE" = "l2tpv3" ]; then
-    KERNEL_VERSION=$(uname -r)
-    echo -e "${YELLOW}[2/6] Installing kernel modules for ${KERNEL_VERSION}...${NC}"
-    apt-get install -y -qq "linux-modules-extra-${KERNEL_VERSION}" 2>/dev/null || \
-        echo -e "${YELLOW}Warning: Could not install linux-modules-extra (may already be available)${NC}"
+KERNEL_VERSION=$(uname -r)
+echo -e "${YELLOW}[2/6] Installing L2TPv3 kernel modules for ${KERNEL_VERSION}...${NC}"
+apt-get install -y -qq "linux-modules-extra-${KERNEL_VERSION}" 2>/dev/null || \
+    echo -e "${YELLOW}Warning: Could not install linux-modules-extra (may already be built-in)${NC}"
 
-    echo -e "${YELLOW}[3/6] Loading L2TP kernel modules...${NC}"
-    modprobe l2tp_core 2>/dev/null || true
-    modprobe l2tp_netlink 2>/dev/null || true
-    modprobe l2tp_eth 2>/dev/null || true
+echo -e "${YELLOW}[3/6] Loading L2TPv3 kernel modules...${NC}"
+modprobe l2tp_core 2>/dev/null || true
+modprobe l2tp_netlink 2>/dev/null || true
+modprobe l2tp_eth 2>/dev/null || true
 
-    cat > /etc/modules-load.d/vortexl2.conf << 'EOF'
+cat > /etc/modules-load.d/vortexl2.conf << 'EOF'
 l2tp_core
 l2tp_netlink
 l2tp_eth
 EOF
-else
-    echo -e "${YELLOW}[2/6] Skipping kernel modules (not needed for EasyTier)...${NC}"
-    echo -e "${YELLOW}[3/6] Skipping L2TP setup (EasyTier mode)...${NC}"
-fi
 
 # ============================================
-# DOWNLOAD AND INSTALL
+# DOWNLOAD AND INSTALL VORTEXL2
 # ============================================
 echo -e "${YELLOW}[4/6] Installing VortexL2 (${INSTALL_VERSION})...${NC}"
 
@@ -205,60 +168,56 @@ fi
 echo -e "${GREEN}✓ VortexL2 ${INSTALL_VERSION} downloaded successfully${NC}"
 
 # ============================================
-# EASYTIER BINARY SETUP
+# EASYTIER BINARY SETUP (ALWAYS INSTALLED)
 # ============================================
-if [ "$TUNNEL_MODE" = "easytier" ]; then
-    echo -e "${YELLOW}Setting up EasyTier binaries...${NC}"
+echo -e "${YELLOW}Setting up EasyTier binaries...${NC}"
 
-    echo -e "${YELLOW}Stopping running EasyTier processes...${NC}"
-    systemctl stop 'vortexl2-easytier-*' 2>/dev/null || true
-    pkill -9 -x easytier-core 2>/dev/null || true
-    pkill -9 -x easytier-cli 2>/dev/null || true
-    sleep 1
+systemctl stop 'vortexl2-easytier-*' 2>/dev/null || true
+pkill -9 -x easytier-core 2>/dev/null || true
+pkill -9 -x easytier-cli 2>/dev/null || true
+sleep 1
 
-    rm -f /usr/local/bin/easytier-core 2>/dev/null || true
-    rm -f /usr/local/bin/easytier-cli 2>/dev/null || true
+rm -f /usr/local/bin/easytier-core /usr/local/bin/easytier-cli 2>/dev/null || true
 
-    ARCH=$(uname -m)
-    case "$ARCH" in
-        x86_64|amd64)
-            EASYTIER_ARCH="linux-x86_64"
-            ;;
-        armv7l|armhf)
-            EASYTIER_ARCH="linux-armv7"
-            ;;
-        aarch64|arm64)
-            EASYTIER_ARCH="linux-aarch64"
-            ;;
-        *)
-            echo -e "${RED}Error: Unsupported architecture: ${ARCH}${NC}"
-            echo -e "${YELLOW}Supported: x86_64, aarch64/arm64, armv7${NC}"
-            exit 1
-            ;;
-    esac
-
-    EASYTIER_SRC="$INSTALL_DIR/core/easytier/$EASYTIER_ARCH"
-    if [ -d "$EASYTIER_SRC" ]; then
-        cp "$EASYTIER_SRC/easytier-core" /usr/local/bin/
-        cp "$EASYTIER_SRC/easytier-cli" /usr/local/bin/
-        chmod +x /usr/local/bin/easytier-core /usr/local/bin/easytier-cli
-        echo -e "${GREEN}✓ EasyTier binaries installed (${EASYTIER_ARCH})${NC}"
-    else
-        echo -e "${RED}Error: EasyTier binaries not found for ${EASYTIER_ARCH}${NC}"
+ARCH=$(uname -m)
+case "$ARCH" in
+    x86_64|amd64)
+        EASYTIER_ARCH="linux-x86_64"
+        ;;
+    armv7l|armhf)
+        EASYTIER_ARCH="linux-armv7"
+        ;;
+    aarch64|arm64)
+        EASYTIER_ARCH="linux-aarch64"
+        ;;
+    *)
+        echo -e "${RED}Error: Unsupported architecture: ${ARCH}${NC}"
+        echo -e "${YELLOW}Supported: x86_64, aarch64/arm64, armv7${NC}"
         exit 1
-    fi
+        ;;
+esac
+
+EASYTIER_SRC="$INSTALL_DIR/core/easytier/$EASYTIER_ARCH"
+if [ -d "$EASYTIER_SRC" ]; then
+    cp "$EASYTIER_SRC/easytier-core" /usr/local/bin/
+    cp "$EASYTIER_SRC/easytier-cli" /usr/local/bin/
+    chmod +x /usr/local/bin/easytier-core /usr/local/bin/easytier-cli
+    echo -e "${GREEN}✓ EasyTier binaries installed (${EASYTIER_ARCH})${NC}"
+else
+    echo -e "${RED}Error: EasyTier binaries not found for ${EASYTIER_ARCH}${NC}"
+    exit 1
 fi
 
 # ============================================
-# PYTHON DEPENDENCIES
+# PYTHON & WEB PANEL DEPENDENCIES
 # ============================================
-echo -e "${YELLOW}[5/6] Installing Python dependencies...${NC}"
+echo -e "${YELLOW}[5/6] Installing Python & Web Panel dependencies...${NC}"
 apt-get install -y -qq python3-rich python3-yaml 2>/dev/null || true
 pip3 install --quiet --break-system-packages -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || \
 pip3 install --quiet -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || {
     echo -e "${YELLOW}Warning: Some pip packages could not be installed automatically; checking core imports...${NC}"
-    python3 -c "import rich, yaml" 2>/dev/null || {
-        echo -e "${RED}Failed to install core Python dependencies (rich, pyyaml)${NC}"
+    python3 -c "import rich, yaml, fastapi, uvicorn, pydantic" 2>/dev/null || {
+        echo -e "${RED}Failed to install required Python dependencies (rich, pyyaml, fastapi, uvicorn, pydantic)${NC}"
         exit 1
     }
 }
@@ -299,27 +258,11 @@ EOF
 chmod 600 "$CONFIG_DIR/config.yaml"
 
 # ============================================
-# SYSTEMD SERVICES
+# SYSTEMD SERVICES (ALL UNITS INSTALLED)
 # ============================================
 echo -e "${YELLOW}[6/6] Installing systemd services...${NC}"
 
-if [ "$TUNNEL_MODE" = "l2tpv3" ]; then
-    # Disable EasyTier services if switching from EasyTier
-    for svc in "$SYSTEMD_DIR"/vortexl2-easytier-*.service; do
-        if [ -f "$svc" ]; then
-            svc_name=$(basename "$svc")
-            systemctl stop "$svc_name" 2>/dev/null || true
-            systemctl disable "$svc_name" 2>/dev/null || true
-        fi
-    done
-    cp "$INSTALL_DIR/systemd/vortexl2-tunnel.service" "$SYSTEMD_DIR/"
-else
-    # Disable L2TPv3 service if switching from L2TPv3
-    systemctl stop vortexl2-tunnel.service 2>/dev/null || true
-    systemctl disable vortexl2-tunnel.service 2>/dev/null || true
-    rm -f "$SYSTEMD_DIR/vortexl2-tunnel.service"
-fi
-
+cp "$INSTALL_DIR/systemd/vortexl2-tunnel.service" "$SYSTEMD_DIR/"
 cp "$INSTALL_DIR/systemd/vortexl2-forward-daemon.service" "$SYSTEMD_DIR/"
 cp "$INSTALL_DIR/systemd/vortexl2-watchdog.service" "$SYSTEMD_DIR/"
 cp "$INSTALL_DIR/systemd/vortexl2-web.service" "$SYSTEMD_DIR/"
@@ -340,6 +283,8 @@ rm -f /etc/sysctl.d/99-vortexl2-forward.conf 2>/dev/null || true
 
 if [ "$TUNNEL_MODE" = "l2tpv3" ]; then
     systemctl enable vortexl2-tunnel.service 2>/dev/null || true
+else
+    systemctl disable vortexl2-tunnel.service 2>/dev/null || true
 fi
 systemctl enable vortexl2-forward-daemon.service 2>/dev/null || true
 
@@ -361,33 +306,30 @@ fi
 systemctl restart vortexl2-forward-daemon.service 2>/dev/null || systemctl start vortexl2-forward-daemon.service 2>/dev/null || true
 echo -e "${GREEN}  ✓ vortexl2-forward-daemon service started (mode: ${EXISTING_FORWARD_MODE})${NC}"
 
+if systemctl is-active --quiet vortexl2-web.service 2>/dev/null; then
+    systemctl restart vortexl2-web.service 2>/dev/null || true
+    echo -e "${GREEN}  ✓ vortexl2-web service restarted${NC}"
+fi
+
 if [ "$EXISTING_FORWARD_MODE" = "none" ]; then
     echo -e "${YELLOW}  ℹ Port forwarding is DISABLED by default${NC}"
-    echo -e "${YELLOW}  ℹ Use 'sudo vortexl2' → Port Forwards → Change Mode to enable${NC}"
+    echo -e "${YELLOW}  ℹ Enable it anytime from the Web Panel or 'sudo vortexl2' → Port Forwards${NC}"
 fi
 
 echo ""
 echo -e "${GREEN}============================================${NC}"
 echo -e "${GREEN}  VortexL2 ${INSTALL_VERSION} Installation Complete!${NC}"
-echo -e "${GREEN}  Tunnel Mode: ${TUNNEL_MODE^^}${NC}"
+echo -e "${GREEN}  Installed: L2TPv3 + EasyTier + Web Panel${NC}"
+echo -e "${GREEN}  Active Tunnel Mode: ${TUNNEL_MODE^^}${NC}"
 echo -e "${GREEN}============================================${NC}"
 echo ""
 echo -e "${CYAN}Next steps:${NC}"
-echo -e "  1. Run: ${GREEN}sudo vortexl2${NC}"
-if [ "$TUNNEL_MODE" = "l2tpv3" ]; then
-    echo -e "  2. Create Tunnel (select IRAN or KHAREJ)"
-    echo -e "  3. Configure IPs"
-else
-    echo -e "  2. Create EasyTier Tunnel (configure mesh)"
-    echo -e "  3. Set peer IP and secret"
-fi
-echo -e "  4. Add port forwards"
+echo -e "  1. Interactive TUI:  ${GREEN}sudo vortexl2${NC}"
+echo -e "  2. Web Panel (CLI):  ${GREEN}sudo vortexl2 web --port 8080${NC}"
+echo -e "  3. Web Panel (24/7): ${GREEN}sudo systemctl enable --now vortexl2-web.service${NC}"
+echo -e "  4. Switch L2TPv3 ↔ EasyTier anytime from the Web Panel or TUI"
 echo ""
 echo -e "${RED}Security Note:${NC}"
-if [ "$TUNNEL_MODE" = "l2tpv3" ]; then
-    echo -e "  L2TPv3 has NO encryption. For sensitive traffic,"
-    echo -e "  consider adding IPsec or WireGuard on top."
-else
-    echo -e "  EasyTier uses encryption by default."
-fi
+echo -e "  • L2TPv3 has NO built-in encryption (use IPsec/WireGuard or TLS inside)."
+echo -e "  • EasyTier uses encryption by default (change the default Network Secret)."
 echo ""

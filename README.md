@@ -11,7 +11,7 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.3.0
+                                    v4.3.1
 ```
 
 ## ✨ Features
@@ -39,14 +39,18 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
 bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh)
 ```
 
-During installation, choose:
-- **L2TPv3** — Traditional L2TP Ethernet tunnel
-- **EasyTier** — Encrypted mesh VPN tunnel
+The installer automatically sets up **all prerequisites** in one step (no prompts):
+- **L2TPv3** kernel modules (`l2tp_core`, `l2tp_netlink`, `l2tp_eth`)
+- **EasyTier** binaries (`easytier-core`, `easytier-cli`)
+- **Port Forwarding** engines (`nftables`, `socat`, `haproxy`)
+- **Web Control Panel** (`fastapi`, `uvicorn`, `vortexl2-web.service`)
+
+You can switch between **L2TPv3** and **EasyTier** anytime from the Web Panel or TUI without reinstalling.
 
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.3.0
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.3.1
 ```
 
 ## 🚀 Quick Start
