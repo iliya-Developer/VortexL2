@@ -125,6 +125,10 @@ rm -f "$SYSTEMD_DIR/vortexl2-forward@.service"
 rm -f "$SYSTEMD_DIR"/vortexl2-socat-*.service
 rm -f /etc/modules-load.d/vortexl2.conf
 rm -f /etc/sysctl.d/99-vortexl2.conf
+if command -v nft &> /dev/null; then
+    nft delete table ip vortexl2_nat 2>/dev/null || true
+    nft delete table inet vortexl2_filter 2>/dev/null || true
+fi
 systemctl daemon-reload
 echo -e "${GREEN}  ✓ Service files removed${NC}"
 

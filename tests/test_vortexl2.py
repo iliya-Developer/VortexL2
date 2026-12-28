@@ -17,6 +17,9 @@ import vortexl2.cron_manager as cron_mod
 import vortexl2.dns_manager as dns_mod
 import vortexl2.ui as ui_mod
 import vortexl2.monitoring as mon_mod
+import vortexl2.nft_manager as nft_mod
+import vortexl2.network_check as net_mod
+import vortexl2.forward as fwd_mod
 
 
 @pytest.fixture
@@ -310,3 +313,104 @@ def test_monitoring_idle_status_and_ping_parse(tmp_path):
 
     with patch.object(mon_mod.MetricsCollector, "run_command", return_value=(True, "64 bytes from 10.30.30.2: icmp_seq=1 ttl=64 time=14.2 ms")):
         assert mon_mod.MetricsCollector.measure_latency("10.30.30.2") == 14.2
+
+
+def test_nftables_tcp_udp_both_and_rollback(isolated_dirs, tmp_path, monkeypatch):
+    cfg_mod.GlobalConfig().tunnel_mode = "l2tpv3"
+    cfg_mod.GlobalConfig().forward_mode = "nftables"
+    assert isinstance(fwd_mod.get_forward_manager(), nft_mod.NftablesManager)
+
+    cm = cfg_mod.ConfigManager()
+    t1 = cm.create_tunnel("tun-nft")
+    t1.local_ip = "1.1.1.1"
+    t1.remote_ip = "2.2.2.2"
+    t1.save()
+
+    rules_file = tmp_path / "vortexl2-forward.nft"
+    monkeypatch.setattr(nft_mod, "NFT_RULES_FILE", rules_file)
+
+    nm = nft_mod.NftablesManager(t1)
+    with patch.object(nm, "is_available", return_value=True), \
+         patch.object(nft_mod, "_run_cmd", return_value=(True, "", "")):
+        ok, msg = nm.add_multiple_forwards("443, 51820", protocol="both")
+        assert ok
+        assert "BOTH" in msg
+
+    assert t1.forwarded_ports == [443, 51820]
+    assert t1.get_port_protocol(443) == "both"
+    ruleset = rules_file.read_text()
+    assert 'iifname != "l2tpeth0" tcp dport 443 dnat to 10.30.30.2:443' in ruleset
+    assert 'iifname != "l2tpeth0" udp dport 443 dnat to 10.30.30.2:443' in ruleset
+    assert 'iifname != "l2tpeth0" udp dport 51820 dnat to 10.30.30.2:51820' in ruleset
+    assert 'oifname "l2tpeth0" ip daddr 10.30.30.2 masquerade' in ruleset
+
+    # Rollback on nft validation failure
+    with patch.object(nm, "is_available", return_value=True), \
+         patch.object(nm, "_apply_ruleset", return_value=(False, "syntax error")):
+        ok2, _ = nm.create_forward(9999, protocol="udp")
+        assert not ok2
+    assert 9999 not in t1.forwarded_ports
+
+
+def test_haproxy_rejects_udp_and_socat_supports_udp(isolated_dirs):
+    cfg_mod.GlobalConfig().tunnel_mode = "l2tpv3"
+    cm = cfg_mod.ConfigManager()
+    t1 = cm.create_tunnel("tun-proto")
+    t1.local_ip = "1.1.1.1"
+    t1.remote_ip = "2.2.2.2"
+    t1.save()
+
+    hm = hap_mod.HAProxyManager(t1)
+    ok, msg = hm.create_forward(51820, protocol="udp")
+    assert not ok
+    assert "nftables" in msg or "socat" in msg
+
+    sm = socat_mod.SocatManager(t1)
+    assert sm._get_service_name(51820, "udp") == "vortexl2-socat-udp-51820"
+    assert sm._get_service_name(443, "tcp") == "vortexl2-socat-443"
+
+    ss_udp = "UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*\n"
+    with patch.object(socat_mod, "run_command", return_value=(True, ss_udp, "")):
+        assert sm._is_port_listening(51820, "udp") is True
+        assert sm._is_port_listening(5182, "udp") is False
+
+
+def test_easytier_protocol_encryption_latency_and_mtu(isolated_dirs):
+    e = et_mod.EasyTierConfig("et-ws", auto_save=False)
+    e.peer_ip = "2001:db8::2"
+    e.port = 8443
+    e.protocol = "wss"
+    e.disable_encryption = True
+    e.latency_first = True
+    e.mtu = 1380
+
+    args = e.get_command_args()
+    assert "--default-protocol" in args and args[args.index("--default-protocol") + 1] == "wss"
+    assert "wss://[::]:8443" in args
+    assert "wss://[2001:db8::2]:8443" in args
+    assert "-u" in args
+    assert "--latency-first" in args
+    assert "--mtu" in args and args[args.index("--mtu") + 1] == "1380"
+
+
+def test_network_check_route_conflict_and_probe():
+    import ipaddress
+    fake_routes = [
+        (ipaddress.IPv4Network("172.17.0.0/16"), "docker0"),
+        (ipaddress.IPv4Network("10.30.30.0/30"), "l2tpeth0"),
+    ]
+    with patch.object(net_mod, "get_system_routes", return_value=fake_routes):
+        conflict = net_mod.check_subnet_conflict("172.17.5.1/30")
+        assert conflict is not None and "docker0" in conflict
+        assert net_mod.check_subnet_conflict("10.30.30.1/30", exclude_ifaces={"l2tpeth0"}) is None
+        free = net_mod.suggest_free_subnets(count=2, prefix=30)
+        assert len(free) == 2
+        assert not any(ipaddress.IPv4Network(s).overlaps(fake_routes[0][0]) for s in free)
+
+    fake_ping = subprocess.CompletedProcess(
+        args=["ping"], returncode=0, stdout="64 bytes from 10.30.30.2: icmp_seq=1 ttl=64 time=8.75 ms", stderr=""
+    )
+    with patch.object(net_mod.subprocess, "run", return_value=fake_ping):
+        probe = net_mod.probe_tunnel_connectivity("10.30.30.2")
+        assert probe["reachable"] is True
+        assert probe["latency_ms"] == 8.75

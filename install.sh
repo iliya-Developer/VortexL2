@@ -161,7 +161,7 @@ echo ""
 # ============================================
 echo -e "${YELLOW}[1/6] Installing system dependencies...${NC}"
 apt-get update -qq
-apt-get install -y -qq python3 python3-pip python3-venv curl haproxy socat iproute2 lsof cron dnsutils
+apt-get install -y -qq python3 python3-pip python3-venv curl haproxy socat nftables iproute2 lsof cron dnsutils
 
 if [ "$TUNNEL_MODE" = "l2tpv3" ]; then
     KERNEL_VERSION=$(uname -r)
@@ -287,7 +287,7 @@ EXISTING_FORWARD_MODE="none"
 if [ -f "$CONFIG_DIR/config.yaml" ]; then
     EXISTING_FORWARD_MODE=$(grep -E '^forward_mode:' "$CONFIG_DIR/config.yaml" | awk '{print $2}' | tr -d '"' | tr -d "'" || true)
     case "$EXISTING_FORWARD_MODE" in
-        haproxy|socat|none) ;;
+        haproxy|socat|nftables|none) ;;
         *) EXISTING_FORWARD_MODE="none" ;;
     esac
 fi

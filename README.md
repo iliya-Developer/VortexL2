@@ -2,7 +2,7 @@
 
 **L2TPv3 & EasyTier Tunnel Manager for Ubuntu/Debian**
 
-A modular, production-quality CLI tool for managing L2TPv3 or EasyTier mesh tunnels with HAProxy-based port forwarding.
+A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mesh tunnels with **HAProxy**, **Socat**, and kernel-speed **nftables** TCP/UDP port forwarding.
 
 ```
  __      __        _            _     ___  
@@ -11,16 +11,24 @@ A modular, production-quality CLI tool for managing L2TPv3 or EasyTier mesh tunn
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.0.1
+                                    v4.1.0
 ```
 
 ## ✨ Features
 
-- 🔧 Interactive TUI management panel with Rich
-- 🌐 **Two tunnel types:** L2TPv3 or EasyTier mesh
-- 🚀 **HAProxy port forwarding**: High performance, manual activation
-- 🔄 Systemd integration for persistence
-- 📦 One-liner installation
+- 🔧 **Interactive Rich TUI** with live mode switching (`L2TPv3 ↔ EasyTier`) and **Edit Tunnel** support
+- 🌐 **Two Tunnel Engines:**
+  - **L2TPv3** (IP or UDP encapsulation, automatic unique `/30` subnets & tunnel/session IDs)
+  - **EasyTier** (multi-tunnel with isolated RPC portals, selectable transport `tcp`/`udp`/`ws`/`wss`/`wg`, optional encryption toggle, `--latency-first`, custom MTU)
+- 🚀 **Three Port Forwarding Engines:**
+  - **nftables** — Kernel-speed **TCP & UDP** NAT forwarding
+  - **Socat** — Per-port **TCP & UDP** systemd services
+  - **HAProxy** — High-performance **TCP** forwarding with `haproxy -c` validation
+- 🩺 **Diagnostics & Watchdog:**
+  - Real end-to-end ping latency & RX/TX traffic counters in tunnel lists
+  - Automatic `ip route` subnet conflict detection & free subnet suggestions
+  - Built-in `vortexl2-watchdog.service` management & live health report
+- 🌍 **DNS Manager:** Concurrent DNS latency scanner with real answer validation & auto-check cron
 
 ## 📦 Installation
 
@@ -29,13 +37,13 @@ bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/
 ```
 
 During installation, choose:
-- **L2TPv3** - Traditional L2TP Ethernet tunnel
-- **EasyTier** - Modern mesh VPN tunnel
+- **L2TPv3** — Traditional L2TP Ethernet tunnel
+- **EasyTier** — Encrypted mesh VPN tunnel
 
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.0.0
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.1.0
 ```
 
 ## 🚀 Quick Start
@@ -45,58 +53,34 @@ sudo vortexl2
 ```
 
 ### L2TPv3 Mode
-1. Create Tunnel → Select IRAN or KHAREJ
-2. Configure IPs and tunnel IDs
-3. Add port forwards (IRAN side only)
+1. **Create Tunnel** → Select `IRAN` or `KHAREJ` (unique subnets & IDs are auto-allocated for multi-tunnel setups)
+2. **Port Forwards** → Choose `nftables` (TCP/UDP), `socat` (TCP/UDP), or `haproxy` (TCP) and add ports
+3. **Edit Tunnel / Health & Watchdog / Switch Mode** directly from the main menu
 
 ### EasyTier Mode
-1. Create Tunnel → Select IRAN or KHAREJ
-2. Configure mesh IP, peer IP, port, secret
-3. Add port forwards
+1. **Create EasyTier Tunnel** → Select `IRAN` or `KHAREJ`, transport (`tcp`/`udp`/`ws`/`wss`/`wg`), port, and secret
+2. **Port Forwards** → Choose `nftables`, `socat`, or `haproxy` and add TCP/UDP ports
+3. **Tunnel Auto-Restart / DNS Manager / Health & Watchdog** from the menu
 
-## 📋 Configuration Examples
+## 📋 Multi-Tunnel Configuration Example (L2TPv3)
 
-### L2TPv3 Setup
-
-| Parameter | IRAN | KHAREJ |
-|-----------|------|--------|
-| Local IP | 1.2.3.4 | 5.6.7.8 |
-| Remote IP | 5.6.7.8 | 1.2.3.4 |
-| Interface IP | 10.30.30.1/30 | 10.30.30.2/30 |
-| Tunnel ID | 1000 | 2000 |
-
-### EasyTier Setup
-
-| Parameter | IRAN | KHAREJ |
-|-----------|------|--------|
-| Tunnel IP | 10.155.155.1 | 10.155.155.2 |
-| Peer IP | (Kharej public) | (Iran public) |
-| Port | 2070 | 2070 |
-| Secret | vortexl2 | vortexl2 |
+| Parameter | Tunnel 1 (IRAN / KHAREJ) | Tunnel 2 (IRAN / KHAREJ) |
+|-----------|--------------------------|--------------------------|
+| Interface IP | `10.30.30.1/30` / `10.30.30.2/30` | `10.30.31.1/30` / `10.30.31.2/30` |
+| Tunnel ID | `1000` / `2000` | `1100` / `2100` |
+| Peer Tunnel ID | `2000` / `1000` | `2100` / `1100` |
+| Session ID | `10` / `20` | `11` / `21` |
 
 ## 🔧 Services
 
 ```bash
-# Check status
 sudo systemctl status vortexl2-tunnel          # L2TPv3
 sudo systemctl status vortexl2-easytier-*      # EasyTier
-sudo systemctl status vortexl2-forward-daemon
+sudo systemctl status vortexl2-forward-daemon  # Port forwarding daemon
+sudo systemctl status vortexl2-watchdog        # Health watchdog
 
-# View logs
 journalctl -u vortexl2-forward-daemon -f
 ```
-
-## 🔍 Troubleshooting
-
-### L2TPv3 Issues
-- Verify matching tunnel IDs (swapped on each side)
-- Check firewall allows IP protocol 115
-- Verify modules: `lsmod | grep l2tp`
-
-### EasyTier Issues
-- Verify same secret on both nodes
-- Check firewall allows the port (default 2070)
-- Check tunnel IP can ping peer
 
 ## 🔄 Uninstall
 
@@ -106,8 +90,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/
 
 ## ⚠️ Security
 
-- **L2TPv3**: NO encryption. Use IPsec or encrypted apps.
-- **EasyTier**: Built-in encryption.
+- **L2TPv3**: No built-in encryption. Use IPsec/WireGuard or encrypted inner protocols (TLS/SSH).
+- **EasyTier**: Encrypted by default (change the default `Network Secret` to a strong key).
 
 ## 📄 License
 
