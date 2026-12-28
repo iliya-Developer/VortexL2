@@ -20,6 +20,8 @@ import vortexl2.monitoring as mon_mod
 import vortexl2.nft_manager as nft_mod
 import vortexl2.network_check as net_mod
 import vortexl2.forward as fwd_mod
+import vortexl2.live_monitor as live_mod
+import vortexl2.main as main_mod
 
 
 @pytest.fixture
@@ -414,3 +416,90 @@ def test_network_check_route_conflict_and_probe():
         probe = net_mod.probe_tunnel_connectivity("10.30.30.2")
         assert probe["reachable"] is True
         assert probe["latency_ms"] == 8.75
+
+
+def test_easytier_backup_peers_and_external_node(isolated_dirs):
+    e = et_mod.EasyTierConfig("et-relay", auto_save=False)
+    e.peer_ip = "1.2.3.4"
+    e.port = 2070
+    e.protocol = "tcp"
+    e.backup_peers = ["5.6.7.8", "wss://relay.example.com:443", "1.2.3.4", "2001:db8::9"]
+    e.external_node = "public.easytier.top:11010"
+
+    args = e.get_command_args()
+    assert "-e" in args
+    assert args[args.index("-e") + 1] == "tcp://public.easytier.top:11010"
+    peers_idx = args.index("--peers")
+    peer_list = args[peers_idx + 1:]
+    assert peer_list == [
+        "tcp://1.2.3.4:2070",
+        "tcp://5.6.7.8:2070",
+        "wss://relay.example.com:443",
+        "tcp://[2001:db8::9]:2070",
+    ]
+
+
+def test_live_monitor_snapshot_rates_and_connections(isolated_dirs):
+    assert live_mod.format_rate_mbps(1_250_000, 1.0) == "10.00 Mbps"
+    assert live_mod.format_rate_mbps(5_000, 1.0) == "40.0 Kbps"
+
+    ss_est = (
+        "0 0 1.2.3.4:443 9.9.9.9:51234\n"
+        "0 0 1.2.3.4:443 8.8.8.8:51235\n"
+        "0 0 [::]:8443 [::1]:40000\n"
+    )
+    fake_ss = subprocess.CompletedProcess(args=["ss"], returncode=0, stdout=ss_est, stderr="")
+    with patch.object(live_mod.subprocess, "run", return_value=fake_ss):
+        counts = live_mod.count_active_port_connections([443, 8443, 2053])
+    assert counts == {443: 2, 8443: 1, 2053: 0}
+
+    cfg_mod.GlobalConfig().tunnel_mode = "l2tpv3"
+    cfg_mod.GlobalConfig().forward_mode = "none"
+    cm = cfg_mod.ConfigManager()
+    t = cm.create_tunnel("live-tun")
+    t.local_ip = "1.1.1.1"
+    t.remote_ip = "2.2.2.2"
+    t.save()
+
+    with patch.object(live_mod, "get_interface_traffic", return_value=(1000, 2000)), \
+         patch.object(live_mod, "probe_tunnel_connectivity", return_value={"reachable": True, "latency_ms": 11.5, "rx_bytes": 1000, "tx_bytes": 2000}):
+        snap, samples = live_mod.collect_live_snapshot({})
+    assert snap["tunnel_mode"] == "l2tpv3"
+    assert len(snap["tunnels"]) == 1
+    assert "live-tun" in samples
+    rendered = live_mod.render_live_dashboard(snap)
+    assert rendered is not None
+
+
+def test_cli_list_status_and_restart(isolated_dirs, capsys):
+    import json
+    cfg_mod.GlobalConfig().tunnel_mode = "easytier"
+    cfg_mod.GlobalConfig().forward_mode = "none"
+    em = et_mod.EasyTierConfigManager()
+    e = em.create_tunnel("cli-et")
+    e.peer_ip = "9.9.9.9"
+    e.backup_peers = ["8.8.8.8"]
+    e.save()
+
+    with patch.object(et_mod.EasyTierManager, "get_status", return_value=(True, "Running")):
+        rc = main_mod.cmd_list(as_json=True)
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["tunnel_mode"] == "easytier"
+    assert out["tunnels"][0]["name"] == "cli-et"
+    assert out["tunnels"][0]["backup_peers"] == ["8.8.8.8"]
+
+    fake_sc = subprocess.CompletedProcess(args=["systemctl"], returncode=0, stdout="active\n", stderr="")
+    with patch.object(et_mod.EasyTierManager, "get_status", return_value=(True, "Running")), \
+         patch.object(live_mod, "probe_tunnel_connectivity", return_value={"reachable": True, "latency_ms": 9.2, "rx_bytes": 500, "tx_bytes": 600}), \
+         patch.object(main_mod.subprocess, "run", return_value=fake_sc):
+        rc2 = main_mod.cmd_status(as_json=True)
+    assert rc2 == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["services"]["watchdog"] == "active"
+    assert status_out["tunnels"][0]["latency_ms"] == 9.2
+
+    with patch.object(et_mod.EasyTierManager, "restart_tunnel", return_value=(True, "restarted")) as mock_rst:
+        rc3 = main_mod.cmd_restart("cli-et")
+    assert rc3 == 0
+    mock_rst.assert_called_once()

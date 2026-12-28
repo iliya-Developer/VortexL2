@@ -11,15 +11,17 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.1.0
+                                    v4.2.0
 ```
 
 ## ✨ Features
 
 - 🔧 **Interactive Rich TUI** with live mode switching (`L2TPv3 ↔ EasyTier`) and **Edit Tunnel** support
+- 📊 **Live Monitor (`rich.live`)**: Real-time RX/TX Mbps throughput, ping latency, total traffic, and active port connections
+- 🤖 **Non-Interactive CLI**: `vortexl2 status --json`, `vortexl2 list --json`, `vortexl2 restart [name|all|forwards]`, `vortexl2 monitor`
 - 🌐 **Two Tunnel Engines:**
   - **L2TPv3** (IP or UDP encapsulation, automatic unique `/30` subnets & tunnel/session IDs)
-  - **EasyTier** (multi-tunnel with isolated RPC portals, selectable transport `tcp`/`udp`/`ws`/`wss`/`wg`, optional encryption toggle, `--latency-first`, custom MTU)
+  - **EasyTier** (multi-tunnel with isolated RPC portals, selectable transport `tcp`/`udp`/`ws`/`wss`/`wg`, backup peers & relay node `-e`, optional encryption toggle, `--latency-first`, custom MTU)
 - 🚀 **Three Port Forwarding Engines:**
   - **nftables** — Kernel-speed **TCP & UDP** NAT forwarding
   - **Socat** — Per-port **TCP & UDP** systemd services
@@ -43,13 +45,17 @@ During installation, choose:
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.1.0
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.2.0
 ```
 
 ## 🚀 Quick Start
 
 ```bash
-sudo vortexl2
+sudo vortexl2                 # Interactive TUI panel
+sudo vortexl2 status --json   # Machine-readable status
+sudo vortexl2 list --json     # List tunnels as JSON
+sudo vortexl2 restart all     # Restart all active tunnels
+sudo vortexl2 monitor         # Real-time traffic & ping dashboard
 ```
 
 ### L2TPv3 Mode
