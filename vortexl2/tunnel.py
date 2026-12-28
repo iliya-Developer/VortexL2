@@ -74,6 +74,7 @@ class TunnelManager:
             result = run_command(["modprobe", module])
             if not result.success:
                 return False, f"Failed to load module {module}: {result.stderr}"
+        run_command(["modprobe", "l2tp_ip"])
         return True, "L2TP kernel modules loaded"
 
     def install_prerequisites(self) -> Tuple[bool, str]:
@@ -219,7 +220,7 @@ class TunnelManager:
             if not result.success and "RTNETLINK answers: File exists" not in result.stderr:
                 return False, f"Failed to assign IP: {result.stderr}"
 
-        mtu = 1280 if self.config.encap_type == "udp" else 1500
+        mtu = 1280 if self.config.encap_type == "udp" else 1420
         result = run_command(["ip", "link", "set", "dev", self.interface_name, "mtu", str(mtu)])
         if not result.success:
             return False, f"Failed to set MTU: {result.stderr}"
@@ -260,23 +261,54 @@ class TunnelManager:
 
         return True, "\n".join(steps)
 
-    def _udp_firewall_rules(self) -> List[List[str]]:
-        port = str(self.config.udp_port)
-        return [
-            ["INPUT", "-p", "udp", "--dport", port, "-j", "ACCEPT"],
-            ["OUTPUT", "-p", "udp", "--sport", port, "-j", "ACCEPT"],
+    def _firewall_rules(self) -> List[List[str]]:
+        iface = self.interface_name
+        rules: List[List[str]] = [
+            ["INPUT", "-i", iface, "-j", "ACCEPT"],
+            ["FORWARD", "-i", iface, "-j", "ACCEPT"],
+            ["FORWARD", "-o", iface, "-j", "ACCEPT"],
         ]
+        if self.config.encap_type == "udp":
+            port = str(self.config.udp_port)
+            rules.extend([
+                ["INPUT", "-p", "udp", "--dport", port, "-j", "ACCEPT"],
+                ["OUTPUT", "-p", "udp", "--sport", port, "-j", "ACCEPT"],
+            ])
+        else:
+            rules.extend([
+                ["INPUT", "-p", "115", "-j", "ACCEPT"],
+                ["OUTPUT", "-p", "115", "-j", "ACCEPT"],
+            ])
+        return rules
+
+    def _manage_ufw_rules(self, allow: bool) -> None:
+        if not run_command(["which", "ufw"]).success:
+            return
+        st = run_command(["ufw", "status"])
+        if not st.success or "Status: active" not in st.stdout:
+            return
+        iface = self.interface_name
+        cmds = [
+            ["allow", "in", "on", iface],
+            ["route", "allow", "in", "on", iface],
+            ["route", "allow", "out", "on", iface],
+        ]
+        if self.config.encap_type == "udp":
+            cmds.append(["allow", f"{int(self.config.udp_port)}/udp"])
+        for args in cmds:
+            if allow:
+                run_command(["ufw", *args])
+            else:
+                run_command(["ufw", "delete", *args])
 
     def configure_firewall(self) -> Tuple[bool, str]:
-        """Configure idempotent firewall rules for UDP encapsulation."""
-        if self.config.encap_type != "udp":
-            return True, "Firewall rules not needed for IP encapsulation"
+        """Configure idempotent firewall rules for L2TPv3 (IP/UDP) and tunnel interface."""
+        self._manage_ufw_rules(allow=True)
 
         if not run_command(["which", "iptables"]).success:
             return True, "iptables not installed; skipping firewall rules"
 
-        port = self.config.udp_port
-        for rule in self._udp_firewall_rules():
+        for rule in self._firewall_rules():
             check_res = run_command(["iptables", "-C", *rule])
             if check_res.success:
                 continue
@@ -284,15 +316,16 @@ class TunnelManager:
             if not add_res.success:
                 return False, f"Failed to add firewall rule: {add_res.stderr}"
 
-        return True, f"Firewall configured for UDP port {port}"
+        if self.config.encap_type == "udp":
+            return True, f"Firewall configured for UDP port {self.config.udp_port} & {self.interface_name}"
+        return True, f"Firewall configured for IP proto 115 & {self.interface_name}"
 
     def cleanup_firewall(self) -> None:
-        """Remove UDP encapsulation firewall rules if present."""
-        if self.config.encap_type != "udp":
-            return
+        """Remove L2TPv3 firewall rules if present."""
+        self._manage_ufw_rules(allow=False)
         if not run_command(["which", "iptables"]).success:
             return
-        for rule in self._udp_firewall_rules():
+        for rule in self._firewall_rules():
             while run_command(["iptables", "-C", *rule]).success:
                 if not run_command(["iptables", "-D", *rule]).success:
                     break
@@ -372,11 +405,10 @@ class TunnelManager:
         if not success:
             steps.append("Warning: Routing configuration had issues")
 
-        if self.config.encap_type == "udp":
-            success, msg = self.configure_firewall()
-            steps.append(f"Configure firewall: {msg}")
-            if not success:
-                return False, "\n".join(steps)
+        success, msg = self.configure_firewall()
+        steps.append(f"Configure firewall: {msg}")
+        if not success:
+            return False, "\n".join(steps)
 
         steps.append(f"\n✓ Tunnel '{tunnel_name}' setup complete!")
         return True, "\n".join(steps)

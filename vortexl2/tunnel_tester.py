@@ -1345,9 +1345,9 @@ def _speed_test_tcp(
     target_ip: str,
     port: int,
     token: str,
-    duration_sec: float = 0.7,
+    duration_sec: float = 0.8,
     timeout_sec: float = 2.5,
-    streams: int = 2,
+    streams: int = 4,
 ) -> Tuple[Optional[float], Optional[float]]:
     dur = max(0.2, min(3.0, duration_sec))
     max_bytes = 16 * 1024 * 1024
@@ -1423,9 +1423,9 @@ def _speed_test_ws(
     port: int,
     token: str,
     use_tls: bool = False,
-    duration_sec: float = 0.7,
+    duration_sec: float = 0.8,
     timeout_sec: float = 2.5,
-    streams: int = 2,
+    streams: int = 4,
 ) -> Tuple[Optional[float], Optional[float]]:
     dur = max(0.2, min(3.0, duration_sec))
     max_bytes = 16 * 1024 * 1024
@@ -1592,8 +1592,8 @@ def _speed_test_udp(
                 pkt = hdr + (b"U" * max(0, pkt_size - len(hdr)))
                 sock.sendto(pkt, (target_ip, port))
                 seq += 1
-                if seq % 16 == 0:
-                    time.sleep(0.0001)
+                if seq % 8 == 0:
+                    time.sleep(0.0002)
             send_dt = max(0.005, time.perf_counter() - t_send0)
             sock.settimeout(min(0.5, timeout_sec))
             for _ in range(3):
@@ -1612,34 +1612,35 @@ def _speed_test_udp(
                 except socket.timeout:
                     continue
 
-        # Download (RX)
-        run_dn = secrets.token_hex(4)
-        sock.sendto(
-            f"{magic}:{token}:DOWN_START:{run_dn}:{pkt_size}:{int(dur * 1000)}:{max_pkts}".encode("utf-8"),
-            (target_ip, port),
-        )
-        sock.settimeout(0.35)
+        # Download (RX) — retry DOWN_START up to 3 times if first packet drops
         dn_bytes = 0
         first_rx: Optional[float] = None
         last_rx: Optional[float] = None
-        dn_deadline = time.perf_counter() + dur + 1.2
-        data_prefix = f"{magic}:D:{run_dn}:".encode("utf-8")
-        end_prefix = f"{magic}:DOWN_END:{run_dn}:".encode("utf-8")
-        while time.perf_counter() < dn_deadline:
-            try:
-                data, _ = sock.recvfrom(4096)
-                now = time.perf_counter()
-                if data.startswith(data_prefix):
-                    if first_rx is None:
-                        first_rx = now
-                    last_rx = now
-                    dn_bytes += len(data)
-                elif data.startswith(end_prefix):
+        for _attempt in range(3):
+            run_dn = secrets.token_hex(4)
+            sock.sendto(
+                f"{magic}:{token}:DOWN_START:{run_dn}:{pkt_size}:{int(dur * 1000)}:{max_pkts}".encode("utf-8"),
+                (target_ip, port),
+            )
+            sock.settimeout(0.35)
+            dn_deadline = time.perf_counter() + dur + 1.2
+            data_prefix = f"{magic}:D:{run_dn}:".encode("utf-8")
+            end_prefix = f"{magic}:DOWN_END:{run_dn}:".encode("utf-8")
+            while time.perf_counter() < dn_deadline:
+                try:
+                    data, _ = sock.recvfrom(4096)
+                    now = time.perf_counter()
+                    if data.startswith(data_prefix):
+                        if first_rx is None:
+                            first_rx = now
+                        last_rx = now
+                        dn_bytes += len(data)
+                    elif data.startswith(end_prefix):
+                        break
+                except socket.timeout:
                     break
-            except socket.timeout:
-                if first_rx is not None:
-                    break
-                continue
+            if dn_bytes > 0:
+                break
         if dn_bytes > 0 and first_rx is not None and last_rx is not None:
             dn_dt = max(0.005, last_rx - first_rx)
             rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1)
@@ -1704,8 +1705,8 @@ def _speed_test_raw_ip(
                 pkt = hdr + (b"R" * max(0, pkt_size - len(hdr)))
                 sock.sendto(pkt, (target_ip, 0))
                 seq += 1
-                if seq % 16 == 0:
-                    time.sleep(0.0001)
+                if seq % 8 == 0:
+                    time.sleep(0.0002)
             send_dt = max(0.005, time.perf_counter() - t_send0)
             ok_prefix = RAW_L2TP_PREFIX + f"UP_OK:{run_up}:".encode("utf-8")
             got_ok = False
@@ -1734,38 +1735,39 @@ def _speed_test_raw_ip(
                 if got_ok:
                     break
 
-        # Download (RX)
-        run_dn = secrets.token_hex(4)
-        sock.sendto(
-            RAW_L2TP_PREFIX + f"{token}:DOWN_START:{run_dn}:{pkt_size}:{int(dur * 1000)}:{max_pkts}".encode("utf-8"),
-            (target_ip, 0),
-        )
-        sock.settimeout(0.35)
+        # Download (RX) — retry DOWN_START up to 3 times if first packet drops
         dn_bytes = 0
         first_rx: Optional[float] = None
         last_rx: Optional[float] = None
-        dn_deadline = time.perf_counter() + dur + 1.2
-        data_prefix = RAW_L2TP_PREFIX + f"D:{run_dn}:".encode("utf-8")
-        end_prefix = RAW_L2TP_PREFIX + f"DOWN_END:{run_dn}:".encode("utf-8")
-        while time.perf_counter() < dn_deadline:
-            try:
-                data, addr = sock.recvfrom(4096)
-                if addr[0] != target_ip or len(data) < 24:
-                    continue
-                ihl = (data[0] & 0x0F) * 4
-                payload = data[ihl:]
-                now = time.perf_counter()
-                if payload.startswith(data_prefix):
-                    if first_rx is None:
-                        first_rx = now
-                    last_rx = now
-                    dn_bytes += len(payload)
-                elif payload.startswith(end_prefix):
+        for _attempt in range(3):
+            run_dn = secrets.token_hex(4)
+            sock.sendto(
+                RAW_L2TP_PREFIX + f"{token}:DOWN_START:{run_dn}:{pkt_size}:{int(dur * 1000)}:{max_pkts}".encode("utf-8"),
+                (target_ip, 0),
+            )
+            sock.settimeout(0.35)
+            dn_deadline = time.perf_counter() + dur + 1.2
+            data_prefix = RAW_L2TP_PREFIX + f"D:{run_dn}:".encode("utf-8")
+            end_prefix = RAW_L2TP_PREFIX + f"DOWN_END:{run_dn}:".encode("utf-8")
+            while time.perf_counter() < dn_deadline:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                    if addr[0] != target_ip or len(data) < 24:
+                        continue
+                    ihl = (data[0] & 0x0F) * 4
+                    payload = data[ihl:]
+                    now = time.perf_counter()
+                    if payload.startswith(data_prefix):
+                        if first_rx is None:
+                            first_rx = now
+                        last_rx = now
+                        dn_bytes += len(payload)
+                    elif payload.startswith(end_prefix):
+                        break
+                except socket.timeout:
                     break
-            except socket.timeout:
-                if first_rx is not None:
-                    break
-                continue
+            if dn_bytes > 0:
+                break
         if dn_bytes > 0 and first_rx is not None and last_rx is not None:
             dn_dt = max(0.005, last_rx - first_rx)
             rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1)
@@ -1859,13 +1861,19 @@ def run_tunnel_test(
             if l2_ip.get("reachable") and run_speed:
                 l2_ip_tx, l2_ip_rx = _speed_test_raw_ip(target_ip, token, 1360, spd_dur, timeout_sec)
                 l2_ip_tp = _combine_speed(l2_ip_tx, l2_ip_rx)
+                time.sleep(0.12)
+            l2_ip_note = l2_ip.get("note") or (
+                "Direct IP proto 115 passed" if l2_ip["reachable"] else "IP proto 115 dropped by firewall/NAT"
+            )
+            if l2_ip.get("reachable") and run_speed and l2_ip_tx is None and l2_ip_rx is None:
+                l2_ip_note = "Ping passed, but bulk IP-115 speed test failed (possible ISP/NAT proto-115 filtering)"
             results.append({
                 "id": "l2tpv3_ip",
                 "engine": "l2tpv3",
                 "protocol": "ip",
                 "label": "L2TPv3 (IP Direct · Proto 115)",
                 "status": l2_ip.get("status") or ("pass" if l2_ip["reachable"] else "blocked"),
-                "note": l2_ip.get("note") or ("Direct IP proto 115 passed" if l2_ip["reachable"] else "IP proto 115 dropped by firewall/NAT"),
+                "note": l2_ip_note,
                 "tx_mbps": l2_ip_tx,
                 "rx_mbps": l2_ip_rx,
                 "throughput_mbps": l2_ip_tp,
@@ -1878,6 +1886,7 @@ def run_tunnel_test(
             if l2_udp.get("reachable") and run_speed:
                 l2_udp_tx, l2_udp_rx = _speed_test_udp(target_ip, port, token, "VXL2U1", 1380, spd_dur, timeout_sec)
                 l2_udp_tp = _combine_speed(l2_udp_tx, l2_udp_rx)
+                time.sleep(0.12)
             results.append({
                 "id": "l2tpv3_udp",
                 "engine": "l2tpv3",
@@ -1898,6 +1907,7 @@ def run_tunnel_test(
             if et_tcp.get("reachable") and run_speed:
                 et_tcp_tx, et_tcp_rx = _speed_test_tcp(target_ip, port, token, spd_dur, timeout_sec)
                 et_tcp_tp = _combine_speed(et_tcp_tx, et_tcp_rx) or et_tcp_tp
+                time.sleep(0.12)
             results.append({
                 "id": "easytier_tcp",
                 "engine": "easytier",
@@ -1917,6 +1927,7 @@ def run_tunnel_test(
             if et_udp.get("reachable") and run_speed:
                 et_udp_tx, et_udp_rx = _speed_test_udp(target_ip, port, token, "VXUDP1", 1200, spd_dur, timeout_sec)
                 et_udp_tp = _combine_speed(et_udp_tx, et_udp_rx)
+                time.sleep(0.12)
             results.append({
                 "id": "easytier_udp",
                 "engine": "easytier",
@@ -1936,6 +1947,7 @@ def run_tunnel_test(
             if et_ws.get("reachable") and run_speed:
                 et_ws_tx, et_ws_rx = _speed_test_ws(target_ip, port, token, False, spd_dur, timeout_sec)
                 et_ws_tp = _combine_speed(et_ws_tx, et_ws_rx)
+                time.sleep(0.12)
             results.append({
                 "id": "easytier_ws",
                 "engine": "easytier",
@@ -1962,6 +1974,7 @@ def run_tunnel_test(
             if wss_status == "pass" and et_wss.get("reachable") and run_speed:
                 et_wss_tx, et_wss_rx = _speed_test_ws(target_ip, port, token, True, spd_dur, timeout_sec)
                 et_wss_tp = _combine_speed(et_wss_tx, et_wss_rx)
+                time.sleep(0.12)
             results.append({
                 "id": "easytier_wss",
                 "engine": "easytier",

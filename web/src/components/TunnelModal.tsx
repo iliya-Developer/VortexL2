@@ -268,7 +268,7 @@ export const TunnelModal: React.FC<Props> = ({
                   className={`seg-btn ${selectedMode === "l2tpv3" ? "active" : ""}`}
                   onClick={() => {
                     setSelectedMode("l2tpv3");
-                    loadDefaults(side, "l2tpv3");
+                    loadDefaults(side, "l2tpv3", prefill || undefined);
                   }}
                 >
                   L2TPv3
@@ -278,7 +278,7 @@ export const TunnelModal: React.FC<Props> = ({
                   className={`seg-btn ${selectedMode === "easytier" ? "active" : ""}`}
                   onClick={() => {
                     setSelectedMode("easytier");
-                    loadDefaults(side, "easytier");
+                    loadDefaults(side, "easytier", prefill || undefined);
                   }}
                 >
                   EasyTier
@@ -293,7 +293,7 @@ export const TunnelModal: React.FC<Props> = ({
                     onChange={(e) => {
                       const next = e.target.value as "IRAN" | "KHAREJ";
                       setSide(next);
-                      loadDefaults(next, selectedMode);
+                      loadDefaults(next, selectedMode, prefill || undefined);
                     }}
                   >
                     <option value="IRAN">IRAN</option>

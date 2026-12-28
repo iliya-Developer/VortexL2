@@ -271,6 +271,23 @@ def test_tunnel_manager_exact_checks_and_rp_filter(isolated_dirs):
     assert ok
     assert not any(c[:2] == ["iptables", "-I"] for c in fw_calls)
 
+    # IP encap must use MTU 1420 and configure proto 115 + interface rules
+    t.encap_type = "ip"
+    ip_encap_calls = []
+    def fake_ip_encap_run(cmd, check=False):
+        ip_encap_calls.append(cmd)
+        if cmd[:2] == ["iptables", "-C"]:
+            return tun_mod.CommandResult(False, "", "", 1)
+        return tun_mod.CommandResult(True, "", "", 0)
+
+    with patch.object(tun_mod, "run_command", side_effect=fake_ip_encap_run):
+        ok_ip, _ = tm.assign_ip()
+        ok_fw, _ = tm.configure_firewall()
+    assert ok_ip and ok_fw
+    assert any(c == ["ip", "link", "set", "dev", "l2tpeth0", "mtu", "1420"] for c in ip_encap_calls)
+    assert any(c == ["iptables", "-I", "INPUT", "-p", "115", "-j", "ACCEPT"] for c in ip_encap_calls)
+    assert any(c == ["iptables", "-I", "FORWARD", "-i", "l2tpeth0", "-j", "ACCEPT"] for c in ip_encap_calls)
+
 
 def test_cron_manager_quotes_and_schedule():
     assert cron_mod._build_cron_schedule(120) == ("0 */2 * * *", "every 2 hours")
