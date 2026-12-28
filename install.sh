@@ -5,7 +5,7 @@
 #
 # Usage:
 #   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh)
-#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.3.1
+#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.3.2
 #
 
 set -e
@@ -213,14 +213,28 @@ fi
 # ============================================
 echo -e "${YELLOW}[5/6] Installing Python & Web Panel dependencies...${NC}"
 apt-get install -y -qq python3-rich python3-yaml 2>/dev/null || true
-pip3 install --quiet --break-system-packages -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || \
-pip3 install --quiet -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || {
-    echo -e "${YELLOW}Warning: Some pip packages could not be installed automatically; checking core imports...${NC}"
-    python3 -c "import rich, yaml, fastapi, uvicorn, pydantic" 2>/dev/null || {
-        echo -e "${RED}Failed to install required Python dependencies (rich, pyyaml, fastapi, uvicorn, pydantic)${NC}"
-        exit 1
-    }
-}
+
+VENV_DIR="$INSTALL_DIR/.venv"
+VENV_PY="$VENV_DIR/bin/python"
+
+if ! python3 -m venv "$VENV_DIR"; then
+    echo -e "${RED}Failed to create Python virtual environment at ${VENV_DIR}${NC}"
+    exit 1
+fi
+
+if ! "$VENV_PY" -m pip install --no-cache-dir -r "$INSTALL_DIR/requirements.txt"; then
+    echo -e "${YELLOW}pip install failed; trying apt fallback for Python packages...${NC}"
+    apt-get install -y -qq python3-rich python3-yaml python3-fastapi python3-uvicorn python3-pydantic 2>/dev/null || true
+    rm -rf "$VENV_DIR"
+    python3 -m venv --system-site-packages "$VENV_DIR"
+    "$VENV_PY" -m pip install --no-cache-dir -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || true
+fi
+
+if ! "$VENV_PY" -c "import rich, yaml, fastapi, uvicorn, pydantic"; then
+    echo -e "${RED}Failed to install required Python dependencies (rich, pyyaml, fastapi, uvicorn, pydantic)${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✓ Python & Web Panel dependencies installed${NC}"
 
 # ============================================
 # CREATE LAUNCHER AND CONFIG
@@ -228,6 +242,9 @@ pip3 install --quiet -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || {
 cat > "$BIN_PATH" << 'EOF'
 #!/bin/bash
 # VortexL2 Launcher
+if [ -x /opt/vortexl2/.venv/bin/python ]; then
+    exec /opt/vortexl2/.venv/bin/python /opt/vortexl2/vortexl2/main.py "$@"
+fi
 exec python3 /opt/vortexl2/vortexl2/main.py "$@"
 EOF
 chmod +x "$BIN_PATH"

@@ -59,8 +59,12 @@ echo ""
 
 # 1. Tear down active L2TPv3 tunnels/sessions cleanly
 echo -e "${YELLOW}[1/7] Tearing down active tunnels and services...${NC}"
-if [ -d "$INSTALL_DIR/vortexl2" ] && command -v python3 &> /dev/null; then
-    PYTHONPATH="$INSTALL_DIR" python3 - << 'PY' 2>/dev/null || true
+UNINSTALL_PY="python3"
+if [ -x "$INSTALL_DIR/.venv/bin/python" ]; then
+    UNINSTALL_PY="$INSTALL_DIR/.venv/bin/python"
+fi
+if [ -d "$INSTALL_DIR/vortexl2" ] && command -v "$UNINSTALL_PY" &> /dev/null; then
+    PYTHONPATH="$INSTALL_DIR" "$UNINSTALL_PY" - << 'PY' 2>/dev/null || true
 from vortexl2.config import ConfigManager
 from vortexl2.tunnel import TunnelManager
 for cfg in ConfigManager().get_all_tunnels():

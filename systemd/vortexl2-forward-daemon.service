@@ -9,7 +9,7 @@ Documentation=https://github.com/iliya-Developer/VortexL2
 Type=simple
 WorkingDirectory=/opt/vortexl2
 Environment=PYTHONPATH=/opt/vortexl2
-ExecStart=/usr/bin/python3 -m vortexl2.forward_daemon
+ExecStart=/opt/vortexl2/.venv/bin/python -m vortexl2.forward_daemon
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=5

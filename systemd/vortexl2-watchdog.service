@@ -6,7 +6,9 @@ Wants=vortexl2-tunnel.service
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/bin/python3 -m vortexl2.tunnel_watchdog
+WorkingDirectory=/opt/vortexl2
+Environment=PYTHONPATH=/opt/vortexl2
+ExecStart=/opt/vortexl2/.venv/bin/python -m vortexl2.tunnel_watchdog
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal
