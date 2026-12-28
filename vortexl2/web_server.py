@@ -388,7 +388,7 @@ class EasyTierCreateRequest(BaseModel):
     name: str
     side: str = "IRAN"
     local_ip: str
-    peer_ip: str
+    peer_ip: str = ""
     port: int = 2070
     protocol: str = "tcp"
     network_secret: str = "vortexl2"
@@ -403,7 +403,7 @@ class EasyTierCreateRequest(BaseModel):
 
 class EasyTierUpdateRequest(BaseModel):
     local_ip: str
-    peer_ip: str
+    peer_ip: str = ""
     port: int = 2070
     protocol: str = "tcp"
     network_secret: str = "vortexl2"
@@ -962,8 +962,10 @@ async def api_create_easytier(body: EasyTierCreateRequest, user: str = Depends(r
             raise HTTPException(status_code=409, detail=f"Tunnel '{name}' already exists")
 
         cfg = em.create_tunnel(name)
+        peer_clean = body.peer_ip.strip()
         cfg._config["local_ip"] = body.local_ip.strip()
-        cfg._config["peer_ip"] = body.peer_ip.strip()
+        cfg._config["peer_ip"] = peer_clean or None
+        cfg._config["listener_only"] = not bool(peer_clean)
         cfg._config["port"] = body.port
         cfg._config["protocol"] = body.protocol.lower()
         cfg._config["network_secret"] = body.network_secret
@@ -1003,8 +1005,10 @@ async def api_update_easytier(name: str, body: EasyTierUpdateRequest, user: str 
         if not cfg:
             raise HTTPException(status_code=404, detail=f"Tunnel '{name}' not found")
 
+        peer_clean = body.peer_ip.strip()
         cfg._config["local_ip"] = body.local_ip.strip()
-        cfg._config["peer_ip"] = body.peer_ip.strip()
+        cfg._config["peer_ip"] = peer_clean or None
+        cfg._config["listener_only"] = not bool(peer_clean)
         cfg._config["port"] = body.port
         cfg._config["protocol"] = body.protocol.lower()
         cfg._config["network_secret"] = body.network_secret

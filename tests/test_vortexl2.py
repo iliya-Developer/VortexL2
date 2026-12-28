@@ -816,3 +816,57 @@ def test_web_panel_port_config_api_and_cli(isolated_dirs, monkeypatch, capsys):
     out_set = json.loads(capsys.readouterr().out)
     assert out_set["ok"] is True and out_set["port"] == free_port2
     assert web_mod.get_web_port() == free_port2
+
+
+def test_easytier_listener_only_mode_and_outbound_stall_diag(isolated_dirs, monkeypatch):
+    import vortexl2.easytier_manager as et_mod
+    import vortexl2.web_server as web_mod
+    import vortexl2.tunnel_tester as tester_mod
+    from fastapi.testclient import TestClient
+
+    conf_dir, _ = isolated_dirs
+    monkeypatch.setattr(web_mod, "CONFIG_DIR", conf_dir)
+    monkeypatch.setattr(web_mod, "WEB_CONFIG_FILE", conf_dir / "web_config.yaml")
+    web_mod.ensure_web_config(initial_password="et-pass")
+
+    # Listener-only EasyTierConfig has is_configured() == True and omits --peers
+    cfg = et_mod.EasyTierConfig("et-listen", auto_save=False)
+    assert cfg.is_configured() is False
+    cfg._config["peer_ip"] = None
+    cfg._config["listener_only"] = True
+    assert cfg.is_configured() is True
+    args = cfg.get_command_args()
+    assert "--peers" not in args
+    assert "--listeners" in args
+
+    # API create with blank peer_ip succeeds and sets listener_only=True
+    client = TestClient(web_mod.app)
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "et-pass"}).status_code == 200
+    with patch("vortexl2.main._ensure_easytier_binaries", return_value=True), \
+         patch.object(et_mod.EasyTierManager, "start_tunnel", return_value=(True, "started")):
+        r = client.post("/api/tunnels/easytier", json={
+            "name": "et-rev",
+            "side": "IRAN",
+            "local_ip": "10.155.155.1",
+            "peer_ip": "",
+            "port": 2070,
+            "protocol": "tcp",
+            "network_secret": "sec",
+            "remote_forward_ip": "10.155.155.2",
+        })
+    assert r.status_code == 200
+    saved = et_mod.EasyTierConfigManager().get_tunnel("et-rev")
+    assert saved is not None and saved.peer_ip is None and saved.is_configured() is True
+
+    # Outbound upload stall diagnostic triggers when rx_mbps > 0 and all tx_mbps are None
+    with patch.object(tester_mod, "_probe_tcp_hello", return_value=(True, {"raw115": "1", "tls": "1", "speed": "1"}, None)), \
+         patch.object(tester_mod, "_probe_icmp", return_value={"reachable": True, "sent": 2, "received": 2, "loss_pct": 0.0, "avg_ms": 85.0, "min_ms": 84.0, "max_ms": 86.0, "jitter_ms": 1.0}), \
+         patch.object(tester_mod, "_probe_raw_l2tp_ip", return_value={"reachable": False, "sent": 2, "received": 0, "loss_pct": 100.0, "avg_ms": None, "min_ms": None, "max_ms": None, "jitter_ms": None}), \
+         patch.object(tester_mod, "_probe_udp_echo", return_value={"reachable": True, "sent": 2, "received": 2, "loss_pct": 0.0, "avg_ms": 86.0, "min_ms": 85.0, "max_ms": 87.0, "jitter_ms": 1.0}), \
+         patch.object(tester_mod, "_probe_tcp_echo", return_value={"reachable": True, "sent": 2, "received": 2, "loss_pct": 0.0, "avg_ms": 85.0, "min_ms": 84.0, "max_ms": 86.0, "jitter_ms": 1.0}), \
+         patch.object(tester_mod, "_probe_ws_echo", return_value={"reachable": True, "sent": 2, "received": 2, "loss_pct": 0.0, "avg_ms": 87.0, "min_ms": 86.0, "max_ms": 88.0, "jitter_ms": 1.0}), \
+         patch.object(tester_mod, "_speed_test_udp", return_value=(None, None)), \
+         patch.object(tester_mod, "_speed_test_tcp", return_value=(None, 120.0)), \
+         patch.object(tester_mod, "_speed_test_ws", return_value=(None, 140.0)):
+        rep = tester_mod.run_tunnel_test("1.2.3.4", port=20999, token="tok", count=2, speed_test=True)
+    assert "reverse-connect" in (rep.get("diag_summary") or "").lower()

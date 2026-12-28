@@ -1717,6 +1717,11 @@ export function App() {
                         <p style={{ margin: 0, fontSize: 13, color: "var(--ink-secondary)" }}>
                           {testerReport.recommended.reason}
                         </p>
+                        {testerReport.diag_summary && testerReport.mode === "two_way" && (
+                          <p style={{ margin: "6px 0 0", fontSize: 12.5, color: "var(--warning, #f59e0b)", fontWeight: 500 }}>
+                            {testerReport.diag_summary}
+                          </p>
+                        )}
                         {testerReport.tcp_ports && testerReport.tcp_ports.length > 0 && (
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
                             {testerReport.tcp_ports.map((tp) => (

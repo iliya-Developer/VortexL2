@@ -404,8 +404,16 @@ export const TunnelModal: React.FC<Props> = ({
                     />
                   </div>
                   <div className="field">
-                    <label className="field-label">Peer Public IP</label>
-                    <input className="input mono" value={remoteIp} onChange={(e) => setRemoteIp(e.target.value)} required placeholder="5.6.7.8" />
+                    <label className="field-label">Peer Public IP (optional)</label>
+                    <input
+                      className="input mono"
+                      value={remoteIp}
+                      onChange={(e) => setRemoteIp(e.target.value)}
+                      placeholder="5.6.7.8 (blank = Listener-Only)"
+                    />
+                    <span className="field-hint">
+                      Leave blank on Iran for Listener-Only mode (Kharej connects inbound) if outbound connections stall.
+                    </span>
                   </div>
                 </div>
 

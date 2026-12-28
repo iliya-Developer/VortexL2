@@ -254,16 +254,15 @@ def prompt_easytier_config(config: EasyTierConfig, side: str) -> bool:
     config._config["local_ip"] = local_ip
 
     if side == "IRAN":
-        console.print("\n[dim]Enter the PUBLIC IP of the Kharej server[/]")
-        peer_label = "[bold cyan]Kharej Server Public IP[/]"
+        console.print("\n[dim]Enter the PUBLIC IP of the Kharej server (or leave blank for Listener-Only mode)[/]")
+        peer_label = "[bold cyan]Kharej Server Public IP (blank = Listener-Only)[/]"
     else:
-        console.print("\n[dim]Enter the PUBLIC IP of the Iran server[/]")
-        peer_label = "[bold cyan]Iran Server Public IP[/]"
+        console.print("\n[dim]Enter the PUBLIC IP of the Iran server (or leave blank for Listener-Only mode)[/]")
+        peer_label = "[bold cyan]Iran Server Public IP (blank = Listener-Only)[/]"
 
-    peer_ip = _prompt_ip(peer_label, required=True)
-    if not peer_ip:
-        return False
-    config._config["peer_ip"] = peer_ip
+    peer_ip = _prompt_ip(peer_label, required=False)
+    config._config["peer_ip"] = peer_ip or None
+    config._config["listener_only"] = not bool(peer_ip)
 
     proto = _prompt_easytier_protocol(default=config.protocol)
     config._config["protocol"] = proto
@@ -331,9 +330,7 @@ def prompt_edit_easytier_config(config: EasyTierConfig) -> bool:
         return False
     _warn_if_route_conflict(local_ip, exclude_iface=config.interface_name)
 
-    peer_ip = _prompt_ip("[bold cyan]Peer Public IP[/]", default=config.peer_ip, required=True)
-    if not peer_ip:
-        return False
+    peer_ip = _prompt_ip("[bold cyan]Peer Public IP (blank = Listener-Only)[/]", default=config.peer_ip or "", required=False)
 
     proto = _prompt_easytier_protocol(default=config.protocol)
 
@@ -386,7 +383,8 @@ def prompt_edit_easytier_config(config: EasyTierConfig) -> bool:
     )
 
     config._config["local_ip"] = local_ip
-    config._config["peer_ip"] = peer_ip
+    config._config["peer_ip"] = peer_ip or None
+    config._config["listener_only"] = not bool(peer_ip)
     config._config["protocol"] = proto
     config._config["port"] = port
     config._config["network_secret"] = secret

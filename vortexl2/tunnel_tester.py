@@ -2010,6 +2010,12 @@ def run_tunnel_test(
             passing = [r for r in results if r["status"] == "pass" and r["reachable"]]
             passing.sort(key=_score_candidate)
             if passing:
+                if run_speed and any(r.get("rx_mbps") is not None for r in passing) and all(r.get("tx_mbps") is None for r in passing):
+                    diag_summary = (
+                        "Outbound upload stalled from this server while inbound download succeeded — "
+                        "ISP/firewall is likely throttling outbound connections. Try EasyTier in Reverse-Connect mode "
+                        "(leave Peer IP empty on Iran, connect from Kharej to Iran)."
+                    )
                 best = passing[0]
                 blocked_labels = [r["label"] for r in results if r["status"] == "blocked"]
                 blocked_hint = f" Blocked: {', '.join(blocked_labels[:2])}." if blocked_labels else ""

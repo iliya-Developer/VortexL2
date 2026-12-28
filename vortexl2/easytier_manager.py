@@ -64,6 +64,7 @@ class EasyTierConfig:
         "tunnel_type": "easytier",
         "local_ip": "10.155.155.1",
         "peer_ip": None,
+        "listener_only": False,
         "backup_peers": [],
         "external_node": None,
         "port": 2070,
@@ -323,7 +324,12 @@ class EasyTierConfig:
             self.port_protocols = protos
 
     def is_configured(self) -> bool:
-        return bool(self.peer_ip)
+        return bool(
+            self.peer_ip
+            or self.backup_peers
+            or self.external_node
+            or self._config.get("listener_only")
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return copy.deepcopy(self._config)
@@ -437,6 +443,36 @@ WantedBy=multi-user.target
         except Exception as e:
             return False, f"Failed to create service: {e}"
 
+    def _manage_firewall(self, allow: bool) -> None:
+        """Best-effort UFW/iptables rule management for EasyTier mesh port."""
+        port = int(self.config.port)
+        proto = "udp" if self.config.protocol in ("udp", "wg") else "tcp"
+        try:
+            ok_ufw, out_ufw, _ = self._run_command(["ufw", "status"])
+            if ok_ufw and "Status: active" in out_ufw:
+                cmd = ["ufw", "allow", f"{port}/{proto}"] if allow else ["ufw", "delete", "allow", f"{port}/{proto}"]
+                self._run_command(cmd)
+        except Exception:
+            pass
+        try:
+            ok_ipt, _, _ = self._run_command(["which", "iptables"])
+            if ok_ipt:
+                rule = ["INPUT", "-p", proto, "--dport", str(port), "-j", "ACCEPT"]
+                if allow:
+                    chk, _, _ = self._run_command(["iptables", "-C", *rule])
+                    if not chk:
+                        self._run_command(["iptables", "-I", *rule])
+                else:
+                    for _ in range(5):
+                        chk, _, _ = self._run_command(["iptables", "-C", *rule])
+                        if not chk:
+                            break
+                        ok_del, _, _ = self._run_command(["iptables", "-D", *rule])
+                        if not ok_del:
+                            break
+        except Exception:
+            pass
+
     def start_tunnel(self) -> Tuple[bool, str]:
         if not self.check_easytier_installed():
             return False, "EasyTier binary not found at /usr/local/bin/easytier-core"
@@ -444,6 +480,7 @@ WantedBy=multi-user.target
         if not self.config.is_configured():
             return False, "Tunnel not fully configured (missing peer IP)"
 
+        self._manage_firewall(allow=True)
         success, msg = self._create_service_file()
         if not success:
             return False, msg
@@ -462,6 +499,7 @@ WantedBy=multi-user.target
         return True, f"EasyTier tunnel '{self.config.name}' stopped"
 
     def restart_tunnel(self) -> Tuple[bool, str]:
+        self._manage_firewall(allow=True)
         self._create_service_file()
         success, _, stderr = self._run_command(["systemctl", "restart", self._service_name])
 
@@ -526,6 +564,7 @@ WantedBy=multi-user.target
 
     def full_teardown(self) -> Tuple[bool, str]:
         self.stop_tunnel()
+        self._manage_firewall(allow=False)
 
         service_path = Path(f"/etc/systemd/system/{self._service_name}.service")
         if service_path.exists():
