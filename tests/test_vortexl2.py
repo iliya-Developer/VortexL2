@@ -666,6 +666,17 @@ def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monk
             assert by_id["l2tpv3_ip"]["status"] == "pass"
         assert report["recommended"]["prefill"] is not None
         assert report["recommended"]["prefill"]["remote_ip"] == "127.0.0.1"
+
+        # Token mismatch should report explicit mismatch diagnostic
+        mismatch = tester_mod.run_tunnel_test(
+            target="127.0.0.1",
+            port=srv.bound_port,
+            token="wrong-tok",
+            count=2,
+            timeout_sec=0.6,
+        )
+        assert mismatch["mode"] == "one_way"
+        assert "mismatch" in (mismatch.get("diag_summary") or "").lower()
     finally:
         closed_port = srv.bound_port
         srv.stop()
@@ -679,6 +690,7 @@ def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monk
         timeout_sec=0.4,
     )
     assert fallback["mode"] == "one_way"
+    assert fallback.get("diag_summary")
     assert all(r["status"] == "untested" for r in fallback["results"])
 
     # Web API endpoints for listener & test run

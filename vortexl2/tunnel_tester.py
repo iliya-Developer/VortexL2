@@ -173,7 +173,33 @@ class ProbeServer:
         self.raw_ip_supported = False
         self.tls_supported = False
         self.last_error: Optional[str] = None
+        self.firewall_note: Optional[str] = None
+        self._ufw_opened_port: Optional[int] = None
         self.bound_port: int = self.port
+
+    def _manage_ufw(self, port: int, allow: bool) -> Optional[str]:
+        """If UFW is active and running as root, open/close TCP+UDP probe port."""
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            return None
+        ufw_bin = shutil.which("ufw")
+        if not ufw_bin:
+            return None
+        try:
+            st = subprocess.run([ufw_bin, "status"], capture_output=True, text=True, timeout=4)
+            if st.returncode != 0 or "Status: active" not in (st.stdout or ""):
+                return None
+            if allow:
+                subprocess.run([ufw_bin, "allow", f"{port}/tcp"], capture_output=True, timeout=4)
+                subprocess.run([ufw_bin, "allow", f"{port}/udp"], capture_output=True, timeout=4)
+                self._ufw_opened_port = port
+                return f"UFW active: opened TCP/UDP {port} (also allow in Cloud Security Group if applicable)"
+            else:
+                subprocess.run([ufw_bin, "delete", "allow", f"{port}/tcp"], capture_output=True, timeout=4)
+                subprocess.run([ufw_bin, "delete", "allow", f"{port}/udp"], capture_output=True, timeout=4)
+                self._ufw_opened_port = None
+                return None
+        except Exception:
+            return None
 
     def start(self) -> Tuple[bool, str]:
         if self.running:
@@ -240,6 +266,10 @@ class ProbeServer:
         for th in self._threads:
             th.start()
 
+        self.firewall_note = self._manage_ufw(self.bound_port, allow=True) or (
+            f"Ensure TCP/UDP {self.bound_port} (and IP Proto 115) are open in your firewall / Cloud Security Group"
+        )
+
         caps = ["TCP", "UDP", "WS"]
         if self.tls_supported:
             caps.append("WSS")
@@ -250,6 +280,9 @@ class ProbeServer:
     def stop(self) -> None:
         self._stop_event.set()
         self.running = False
+        if self._ufw_opened_port is not None:
+            self._manage_ufw(self._ufw_opened_port, allow=False)
+        self.firewall_note = None
         for sock in (self._tcp_sock, self._udp_sock, self._raw_sock):
             if sock is not None:
                 try:
@@ -270,6 +303,7 @@ class ProbeServer:
             "token": self.token,
             "raw_ip_supported": self.raw_ip_supported,
             "tls_supported": self.tls_supported,
+            "firewall_note": self.firewall_note,
             "error": self.last_error,
         }
 
@@ -356,7 +390,10 @@ class ProbeServer:
                 if not text:
                     continue
                 parts = text.split(":", 4)
-                if len(parts) >= 3 and parts[0] == "VXTCP1" and parts[1] == self.token:
+                if len(parts) >= 3 and parts[0] == "VXTCP1":
+                    if parts[1] != self.token:
+                        sock.sendall(b"VXTCP1:AUTH_ERR\n")
+                        continue
                     cmd = parts[2]
                     if cmd == "HELLO":
                         caps = f"raw115={int(self.raw_ip_supported)},tls={int(self.tls_supported)}"
@@ -385,10 +422,18 @@ class ProbeServer:
             try:
                 head = data[:128].decode("utf-8", errors="ignore")
                 parts = head.split(":", 4)
-                if len(parts) >= 3 and parts[0] in ("VXUDP1", "VXL2U1", "VXWG01") and parts[1] == self.token:
-                    seq = parts[2]
-                    reply = f"{parts[0]}:OK:{seq}".encode("utf-8")
-                    self._udp_sock.sendto(reply, addr)
+                if len(parts) >= 3 and parts[0] in ("VXUDP1", "VXL2U1", "VXWG01"):
+                    if parts[1] != self.token:
+                        if parts[2] == "HELLO":
+                            self._udp_sock.sendto(b"VXUDP1:AUTH_ERR", addr)
+                        continue
+                    if parts[0] == "VXUDP1" and parts[2] == "HELLO":
+                        caps = f"raw115={int(self.raw_ip_supported)},tls={int(self.tls_supported)}"
+                        self._udp_sock.sendto(f"VXUDP1:HELLO_OK:{caps}".encode("utf-8"), addr)
+                    else:
+                        seq = parts[2]
+                        reply = f"{parts[0]}:OK:{seq}".encode("utf-8")
+                        self._udp_sock.sendto(reply, addr)
             except Exception:
                 continue
 
@@ -412,8 +457,10 @@ class ProbeServer:
                 body = payload[len(RAW_L2TP_PREFIX):].decode("utf-8", errors="ignore")
                 parts = body.split(":", 3)
                 if len(parts) >= 2 and parts[0] == self.token:
-                    seq = parts[1]
-                    reply = RAW_L2TP_PREFIX + f"OK:{seq}".encode("utf-8")
+                    if parts[1] == "HELLO":
+                        reply = RAW_L2TP_PREFIX + b"HELLO_OK"
+                    else:
+                        reply = RAW_L2TP_PREFIX + f"OK:{parts[1]}".encode("utf-8")
                     self._raw_sock.sendto(reply, (addr[0], 0))
             except Exception:
                 continue
@@ -548,7 +595,7 @@ def _probe_icmp(target_ip: str, count: int = 4, timeout_sec: float = 1.5) -> Dic
         return res
 
 
-def _probe_tcp_hello(target_ip: str, port: int, token: str, timeout_sec: float = 1.5) -> Tuple[bool, Dict[str, bool], Optional[str]]:
+def _probe_tcp_hello(target_ip: str, port: int, token: str, timeout_sec: float = 2.5) -> Tuple[bool, Dict[str, bool], Optional[str]]:
     caps = {"raw115": False, "tls": False}
     try:
         with socket.create_connection((target_ip, port), timeout=timeout_sec) as sock:
@@ -560,9 +607,58 @@ def _probe_tcp_hello(target_ip: str, port: int, token: str, timeout_sec: float =
                 caps["raw115"] = "raw115=1" in meta
                 caps["tls"] = "tls=1" in meta
                 return True, caps, None
+            if data == "VXTCP1:AUTH_ERR":
+                return False, caps, "Probe token mismatch between local and remote server"
             return False, caps, "Port open, but not a VortexL2 probe listener"
     except Exception as exc:
         return False, caps, str(exc)
+
+
+def _probe_udp_hello(target_ip: str, port: int, token: str, timeout_sec: float = 2.5) -> Tuple[bool, Dict[str, bool], Optional[str]]:
+    caps = {"raw115": False, "tls": False}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout_sec)
+    try:
+        sock.sendto(f"VXUDP1:{token}:HELLO".encode("utf-8"), (target_ip, port))
+        data, _ = sock.recvfrom(1024)
+        text = data.decode("utf-8", errors="ignore").strip()
+        if text.startswith("VXUDP1:HELLO_OK:"):
+            meta = text.split(":", 2)[2]
+            caps["raw115"] = "raw115=1" in meta
+            caps["tls"] = "tls=1" in meta
+            return True, caps, None
+        if text == "VXUDP1:AUTH_ERR":
+            return False, caps, "Probe token mismatch between local and remote server"
+        return False, caps, "Unexpected UDP response"
+    except Exception as exc:
+        return False, caps, str(exc)
+    finally:
+        sock.close()
+
+
+def _probe_raw_hello(target_ip: str, token: str, timeout_sec: float = 2.0) -> bool:
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, 115)
+    except Exception:
+        return False
+    sock.settimeout(timeout_sec)
+    try:
+        sock.sendto(RAW_L2TP_PREFIX + f"{token}:HELLO".encode("utf-8"), (target_ip, 0))
+        expected = RAW_L2TP_PREFIX + b"HELLO_OK"
+        deadline = time.perf_counter() + timeout_sec
+        while time.perf_counter() < deadline:
+            sock.settimeout(max(0.05, deadline - time.perf_counter()))
+            data, addr = sock.recvfrom(4096)
+            if addr[0] != target_ip or len(data) < 24:
+                continue
+            ihl = (data[0] & 0x0F) * 4
+            if data[ihl:] == expected:
+                return True
+    except Exception:
+        return False
+    finally:
+        sock.close()
+    return False
 
 
 def _probe_tcp_echo(target_ip: str, port: int, token: str, count: int, timeout_sec: float) -> Dict[str, Any]:
@@ -769,7 +865,7 @@ def run_tunnel_test(
     port: int = DEFAULT_PROBE_PORT,
     token: str = DEFAULT_PROBE_TOKEN,
     count: int = 5,
-    timeout_sec: float = 1.5,
+    timeout_sec: float = 2.5,
 ) -> Dict[str, Any]:
     """Run a full two-way (or one-way fallback) tunnel compatibility & quality test."""
     target_ip, err = _resolve_target_ip(target)
@@ -782,7 +878,22 @@ def run_tunnel_test(
     readiness = check_local_readiness()
 
     icmp = _probe_icmp(target_ip, count=count, timeout_sec=timeout_sec)
-    listener_ok, remote_caps, hello_err = _probe_tcp_hello(target_ip, port, token, timeout_sec=timeout_sec)
+    tcp_hello_ok, remote_caps, hello_err = _probe_tcp_hello(target_ip, port, token, timeout_sec=timeout_sec)
+    udp_hello_ok = False
+    raw_hello_ok = False
+    if not tcp_hello_ok:
+        udp_hello_ok, udp_caps, udp_err = _probe_udp_hello(target_ip, port, token, timeout_sec=timeout_sec)
+        if udp_hello_ok:
+            remote_caps = udp_caps
+        else:
+            raw_hello_ok = _probe_raw_hello(target_ip, token, timeout_sec=min(2.0, timeout_sec))
+            if raw_hello_ok:
+                remote_caps = {"raw115": True, "tls": False}
+            elif udp_err and "mismatch" in udp_err.lower():
+                hello_err = udp_err
+
+    listener_ok = tcp_hello_ok or udp_hello_ok or raw_hello_ok
+    diag_summary: Optional[str] = None
 
     results: List[Dict[str, Any]] = []
     tcp_ports_checked: List[Dict[str, Any]] = []
@@ -924,10 +1035,31 @@ def run_tunnel_test(
             }
     else:
         mode = "one_way"
-        for p in sorted({22, 80, 443, port}):
-            tcp_ports_checked.append(_probe_tcp_port_only(target_ip, p, timeout_sec=1.0))
+        for p in sorted({22, 80, 443, 8080, port}):
+            tcp_ports_checked.append(_probe_tcp_port_only(target_ip, p, timeout_sec=1.2))
 
         open_ports = [x for x in tcp_ports_checked if x["open"]]
+        err_low = (hello_err or "").lower()
+        if "mismatch" in err_low:
+            diag_summary = f"Probe token mismatch on :{port}. Make sure Shared Token matches on both servers."
+        elif "refused" in err_low:
+            diag_summary = (
+                f"Port :{port} refused connection — Probe Listener is not running on {target_ip}:{port} "
+                f"(or listening on a different port)."
+            )
+        elif "timed out" in err_low or "timeout" in err_low:
+            open_hint = (
+                f" (Open TCP ports detected: {', '.join(':' + str(x['port']) for x in open_ports)})"
+                if open_ports
+                else ""
+            )
+            diag_summary = (
+                f"Probe port :{port} timed out — blocked by firewall / Cloud Security Group on {target_ip}.{open_hint} "
+                f"Allow TCP/UDP {port} (and IP Proto 115) on the remote server, or set Listen Port & Probe Port to an open port."
+            )
+        else:
+            diag_summary = f"Remote probe listener unreachable on :{port} ({hello_err or 'no response'})."
+
         for row_id, eng, proto, label in [
             ("l2tpv3_ip", "l2tpv3", "ip", "L2TPv3 (IP Direct · Proto 115)"),
             ("l2tpv3_udp", "l2tpv3", "udp", "L2TPv3 (UDP Encap)"),
@@ -943,7 +1075,7 @@ def run_tunnel_test(
                 "protocol": proto,
                 "label": label,
                 "status": "untested",
-                "note": f"Remote probe listener not active on :{port} ({hello_err or 'unreachable'})",
+                "note": diag_summary,
                 "reachable": False,
                 "sent": 0,
                 "received": 0,
@@ -969,11 +1101,7 @@ def run_tunnel_test(
                 "avg_ms": icmp["avg_ms"] if icmp["reachable"] else (best_tcp["latency_ms"] if best_tcp else None),
                 "jitter_ms": icmp["jitter_ms"],
                 "loss_pct": icmp["loss_pct"] if icmp["reachable"] else 0.0,
-                "reason": (
-                    f"One-way check passed ({lat_hint}). Enable Probe Listener on the remote server "
-                    f"(Web Panel -> Tunnel Tester or 'sudo vortexl2 probe-listen --port {port}') "
-                    f"to verify L2TPv3 IP-115, UDP, WS, WSS, and WG directly."
-                ),
+                "reason": f"One-way check passed ({lat_hint}). {diag_summary}",
                 "prefill": {
                     "mode": "easytier",
                     "remote_ip": target_ip,
@@ -990,8 +1118,8 @@ def run_tunnel_test(
                 "jitter_ms": None,
                 "loss_pct": 100.0,
                 "reason": (
-                    f"Neither ICMP nor TCP ports (22/80/443/{port}) responded from {target_ip}. "
-                    f"Verify the IP, routing, or firewall, and enable Probe Listener on the remote server."
+                    f"Neither ICMP nor TCP ports (22/80/443/8080/{port}) responded from {target_ip}. "
+                    f"{diag_summary}"
                 ),
                 "prefill": None,
             }
@@ -1001,6 +1129,7 @@ def run_tunnel_test(
         "target_ip": target_ip,
         "probe_port": port,
         "mode": mode,
+        "diag_summary": diag_summary,
         "readiness": readiness,
         "icmp": icmp,
         "tcp_ports": tcp_ports_checked,

@@ -73,6 +73,7 @@ export interface ProbeListenerStatus {
   token: string;
   raw_ip_supported: boolean;
   tls_supported: boolean;
+  firewall_note?: string | null;
   error: string | null;
   message?: string;
 }
@@ -100,6 +101,7 @@ export interface TunnelTestReport {
   target_ip: string;
   probe_port: number;
   mode: "two_way" | "one_way";
+  diag_summary?: string | null;
   readiness: {
     l2tpv3_ready: boolean;
     easytier_ready: boolean;

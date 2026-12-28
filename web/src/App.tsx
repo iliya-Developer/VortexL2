@@ -46,7 +46,7 @@ type NavTab = "overview" | "tunnels" | "forwards" | "dns" | "tester" | "system" 
 
 interface ToastItem {
   id: number;
-  kind: "positive" | "negative";
+  kind: "positive" | "warning" | "negative";
   text: string;
 }
 
@@ -121,7 +121,7 @@ export function App() {
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const pushToast = useCallback((kind: "positive" | "negative", text: string) => {
+  const pushToast = useCallback((kind: "positive" | "warning" | "negative", text: string) => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
     setTimeout(() => {
@@ -441,10 +441,10 @@ export function App() {
       });
       setTesterReport(res);
       pushToast(
-        res.mode === "two_way" ? "positive" : "negative",
+        res.mode === "two_way" ? "positive" : "warning",
         res.mode === "two_way"
           ? `Two-way probe complete: ${res.recommended.label}`
-          : "One-way fallback complete (remote probe listener not detected)"
+          : "One-way fallback complete (remote probe port unreachable)"
       );
     } catch (err: any) {
       pushToast("negative", err.message);
@@ -1522,6 +1522,11 @@ export function App() {
                   <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
                     Enable this on the remote server so two-way probes can verify L2TPv3 IP-115, UDP, TCP, WS, WSS, and WG directly.
                   </p>
+                  {listenerStatus?.running && listenerStatus.firewall_note && (
+                    <div className="pill pill-warning" style={{ height: "auto", padding: "6px 10px", borderRadius: 10, whiteSpace: "normal" }}>
+                      {listenerStatus.firewall_note}
+                    </div>
+                  )}
                   <div className="grid grid-2">
                     <div className="field">
                       <label className="field-label">Listen Port (TCP + UDP)</label>
@@ -1608,6 +1613,18 @@ export function App() {
                         <p style={{ margin: 0, fontSize: 13, color: "var(--ink-secondary)" }}>
                           {testerReport.recommended.reason}
                         </p>
+                        {testerReport.tcp_ports && testerReport.tcp_ports.length > 0 && (
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                            {testerReport.tcp_ports.map((tp) => (
+                              <span
+                                key={tp.port}
+                                className={`pill ${tp.open ? "pill-positive" : "pill-neutral"} mono`}
+                              >
+                                :{tp.port} {tp.open ? `open (${tp.latency_ms}ms)` : "closed/timeout"}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       {testerReport.recommended.prefill && (
                         <button
@@ -1938,7 +1955,13 @@ export function App() {
         {toasts.map((toast) => (
           <div
             key={toast.id}
-            className={`glass-card-strong toast ${toast.kind === "positive" ? "pill-positive" : "pill-negative"}`}
+            className={`glass-card-strong toast ${
+              toast.kind === "positive"
+                ? "pill-positive"
+                : toast.kind === "warning"
+                ? "pill-warning"
+                : "pill-negative"
+            }`}
           >
             <span>{toast.text}</span>
             <button

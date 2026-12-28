@@ -11,7 +11,7 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.5.0
+                                    v4.5.1
 ```
 
 ## ✨ Features
@@ -51,7 +51,7 @@ Both **L2TPv3** and **EasyTier** run simultaneously — simply choose the tunnel
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.5.0
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.5.1
 ```
 
 ## 🚀 Quick Start
