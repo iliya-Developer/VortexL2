@@ -6,10 +6,10 @@ Documentation=https://github.com/iliya-Developer/VortexL2
 
 [Service]
 Type=oneshot
-# Load required kernel modules before starting
-ExecStartPre=/sbin/modprobe l2tp_core
-ExecStartPre=/sbin/modprobe l2tp_netlink
-ExecStartPre=/sbin/modprobe l2tp_eth
+# Load required kernel modules before starting (best-effort so EasyTier-only hosts still apply)
+ExecStartPre=-/sbin/modprobe l2tp_core
+ExecStartPre=-/sbin/modprobe l2tp_netlink
+ExecStartPre=-/sbin/modprobe l2tp_eth
 # Small delay to ensure network is fully ready
 ExecStartPre=/bin/sleep 2
 ExecStart=/usr/local/bin/vortexl2 apply

@@ -2,7 +2,8 @@
 VortexL2 Live Traffic & Ping Monitor
 
 Real-time Rich Live dashboard showing tunnel status, ping latency,
-RX/TX throughput (Mbps), total traffic, and active forwarded port connections.
+RX/TX throughput (Mbps), total traffic, and active forwarded port connections
+across both L2TPv3 and EasyTier tunnels simultaneously.
 """
 
 import re
@@ -16,7 +17,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich import box
 
-from .config import ConfigManager, GlobalConfig
+from .config import ConfigManager
 from .forward import get_forward_manager, get_forward_mode
 from .network_check import format_bytes, get_interface_traffic, probe_tunnel_connectivity
 
@@ -57,111 +58,105 @@ def format_rate_mbps(bytes_delta: int, elapsed_sec: float) -> str:
     return f"{kbps:.1f} Kbps"
 
 
+def _compute_rates(
+    name: str,
+    rx: int,
+    tx: int,
+    now: float,
+    prev_samples: Dict[str, Tuple[int, int, float]],
+) -> Tuple[str, str, float, float]:
+    prev = prev_samples.get(name)
+    if prev:
+        dt = now - prev[2]
+        rx_delta = max(0, rx - prev[0])
+        tx_delta = max(0, tx - prev[1])
+        rx_rate = format_rate_mbps(rx_delta, dt)
+        tx_rate = format_rate_mbps(tx_delta, dt)
+        rx_mbps = round((rx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
+        tx_mbps = round((tx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
+        return rx_rate, tx_rate, rx_mbps, tx_mbps
+    return "0.00 Mbps", "0.00 Mbps", 0.0, 0.0
+
+
 def collect_live_snapshot(
     prev_samples: Optional[Dict[str, Tuple[int, int, float]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Tuple[int, int, float]]]:
-    """Collect a single telemetry snapshot for all active-mode tunnels and forwards."""
+    """Collect a single telemetry snapshot for all L2TPv3 and EasyTier tunnels and forwards."""
     if prev_samples is None:
         prev_samples = {}
 
     now = time.monotonic()
-    tunnel_mode = GlobalConfig().tunnel_mode
     forward_mode = get_forward_mode()
     new_samples: Dict[str, Tuple[int, int, float]] = {}
     tunnel_rows: List[Dict[str, Any]] = []
 
-    if tunnel_mode == "easytier":
-        from .easytier_manager import EasyTierConfigManager, EasyTierManager
-        tunnels = EasyTierConfigManager().get_all_tunnels()
-        for cfg in tunnels:
-            mgr = EasyTierManager(cfg)
-            is_running, status_text = mgr.get_status()
-            rx, tx = get_interface_traffic(cfg.interface_name)
-            prev = prev_samples.get(cfg.name)
-            if prev:
-                dt = now - prev[2]
-                rx_delta = max(0, rx - prev[0])
-                tx_delta = max(0, tx - prev[1])
-                rx_rate = format_rate_mbps(rx_delta, dt)
-                tx_rate = format_rate_mbps(tx_delta, dt)
-                rx_mbps = round((rx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
-                tx_mbps = round((tx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
-            else:
-                rx_rate = "0.00 Mbps"
-                tx_rate = "0.00 Mbps"
-                rx_mbps = 0.0
-                tx_mbps = 0.0
-            new_samples[cfg.name] = (rx, tx, now)
+    # 1. L2TPv3 tunnels
+    from .tunnel import TunnelManager
+    for cfg in ConfigManager().get_all_tunnels():
+        tm = TunnelManager(cfg)
+        is_up = tm.check_tunnel_exists() and tm.check_session_exists()
+        rx, tx = get_interface_traffic(cfg.interface_name)
+        rx_rate, tx_rate, rx_mbps, tx_mbps = _compute_rates(cfg.name, rx, tx, now, prev_samples)
+        new_samples[cfg.name] = (rx, tx, now)
 
-            latency_ms: Optional[float] = None
-            reachable = False
-            if is_running:
-                probe = probe_tunnel_connectivity(cfg.remote_forward_ip, cfg.interface_name, timeout_sec=1)
-                reachable = probe["reachable"]
-                latency_ms = probe["latency_ms"]
+        latency_ms: Optional[float] = None
+        reachable = False
+        if is_up:
+            probe = probe_tunnel_connectivity(cfg.remote_forward_ip, cfg.interface_name, timeout_sec=1)
+            reachable = probe["reachable"]
+            latency_ms = probe["latency_ms"]
 
-            tunnel_rows.append({
-                "name": cfg.name,
-                "interface": cfg.interface_name,
-                "local_ip": cfg.local_ip,
-                "remote_ip": cfg.remote_forward_ip or cfg.peer_ip or "-",
-                "running": is_running,
-                "reachable": reachable,
-                "status": "Connected" if (is_running and reachable) else ("Running (No Ping)" if is_running else status_text),
-                "latency_ms": latency_ms,
-                "rx_rate": rx_rate,
-                "tx_rate": tx_rate,
-                "rx_mbps": rx_mbps,
-                "tx_mbps": tx_mbps,
-                "rx_bytes": rx,
-                "tx_bytes": tx,
-            })
-    else:
-        from .tunnel import TunnelManager
-        tunnels = ConfigManager().get_all_tunnels()
-        for cfg in tunnels:
-            tm = TunnelManager(cfg)
-            is_up = tm.check_tunnel_exists() and tm.check_session_exists()
-            rx, tx = get_interface_traffic(cfg.interface_name)
-            prev = prev_samples.get(cfg.name)
-            if prev:
-                dt = now - prev[2]
-                rx_delta = max(0, rx - prev[0])
-                tx_delta = max(0, tx - prev[1])
-                rx_rate = format_rate_mbps(rx_delta, dt)
-                tx_rate = format_rate_mbps(tx_delta, dt)
-                rx_mbps = round((rx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
-                tx_mbps = round((tx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
-            else:
-                rx_rate = "0.00 Mbps"
-                tx_rate = "0.00 Mbps"
-                rx_mbps = 0.0
-                tx_mbps = 0.0
-            new_samples[cfg.name] = (rx, tx, now)
+        tunnel_rows.append({
+            "name": cfg.name,
+            "type": "l2tpv3",
+            "interface": cfg.interface_name,
+            "local_ip": cfg.interface_ip,
+            "remote_ip": cfg.remote_forward_ip or cfg.remote_ip or "-",
+            "running": is_up,
+            "reachable": reachable,
+            "status": "Connected" if (is_up and reachable) else ("Up (No Peer Reply)" if is_up else "Stopped"),
+            "latency_ms": latency_ms,
+            "rx_rate": rx_rate,
+            "tx_rate": tx_rate,
+            "rx_mbps": rx_mbps,
+            "tx_mbps": tx_mbps,
+            "rx_bytes": rx,
+            "tx_bytes": tx,
+        })
 
-            latency_ms = None
-            reachable = False
-            if is_up:
-                probe = probe_tunnel_connectivity(cfg.remote_forward_ip, cfg.interface_name, timeout_sec=1)
-                reachable = probe["reachable"]
-                latency_ms = probe["latency_ms"]
+    # 2. EasyTier tunnels
+    from .easytier_manager import EasyTierConfigManager, EasyTierManager
+    for cfg in EasyTierConfigManager().get_all_tunnels():
+        mgr = EasyTierManager(cfg)
+        is_running, status_text = mgr.get_status()
+        rx, tx = get_interface_traffic(cfg.interface_name)
+        rx_rate, tx_rate, rx_mbps, tx_mbps = _compute_rates(cfg.name, rx, tx, now, prev_samples)
+        new_samples[cfg.name] = (rx, tx, now)
 
-            tunnel_rows.append({
-                "name": cfg.name,
-                "interface": cfg.interface_name,
-                "local_ip": cfg.interface_ip,
-                "remote_ip": cfg.remote_forward_ip or cfg.remote_ip or "-",
-                "running": is_up,
-                "reachable": reachable,
-                "status": "Connected" if (is_up and reachable) else ("Up (No Peer Reply)" if is_up else "Stopped"),
-                "latency_ms": latency_ms,
-                "rx_rate": rx_rate,
-                "tx_rate": tx_rate,
-                "rx_mbps": rx_mbps,
-                "tx_mbps": tx_mbps,
-                "rx_bytes": rx,
-                "tx_bytes": tx,
-            })
+        latency_ms = None
+        reachable = False
+        if is_running:
+            probe = probe_tunnel_connectivity(cfg.remote_forward_ip, cfg.interface_name, timeout_sec=1)
+            reachable = probe["reachable"]
+            latency_ms = probe["latency_ms"]
+
+        tunnel_rows.append({
+            "name": cfg.name,
+            "type": "easytier",
+            "interface": cfg.interface_name,
+            "local_ip": cfg.local_ip,
+            "remote_ip": cfg.remote_forward_ip or cfg.peer_ip or "-",
+            "running": is_running,
+            "reachable": reachable,
+            "status": "Connected" if (is_running and reachable) else ("Running (No Ping)" if is_running else status_text),
+            "latency_ms": latency_ms,
+            "rx_rate": rx_rate,
+            "tx_rate": tx_rate,
+            "rx_mbps": rx_mbps,
+            "tx_mbps": tx_mbps,
+            "rx_bytes": rx,
+            "tx_bytes": tx,
+        })
 
     fwd_mgr = get_forward_manager(None)
     forwards = fwd_mgr.list_forwards() if fwd_mgr else []
@@ -170,7 +165,7 @@ def collect_live_snapshot(
         fwd["connections"] = conn_counts.get(int(fwd["port"]), 0)
 
     snapshot = {
-        "tunnel_mode": tunnel_mode,
+        "engines": ["l2tpv3", "easytier"],
         "forward_mode": forward_mode,
         "timestamp": time.strftime("%H:%M:%S"),
         "tunnels": tunnel_rows,
@@ -181,9 +176,11 @@ def collect_live_snapshot(
 
 def render_live_dashboard(snapshot: Dict[str, Any]) -> Group:
     """Render Rich renderables for the live monitor dashboard."""
+    l2tp_count = sum(1 for t in snapshot["tunnels"] if t.get("type") == "l2tpv3")
+    et_count = sum(1 for t in snapshot["tunnels"] if t.get("type") == "easytier")
     header = Panel(
         f"[bold cyan]VortexL2 Live Monitor[/]  |  "
-        f"Mode: [green]{snapshot['tunnel_mode'].upper()}[/]  |  "
+        f"Tunnels: [green]L2TPv3:{l2tp_count} + EasyTier:{et_count}[/]  |  "
         f"Forward: [yellow]{snapshot['forward_mode'].upper()}[/]  |  "
         f"Updated: [white]{snapshot['timestamp']}[/]  |  "
         f"[dim]Press Ctrl+C to return[/]",
@@ -193,6 +190,7 @@ def render_live_dashboard(snapshot: Dict[str, Any]) -> Group:
 
     tun_table = Table(title="Live Tunnel Telemetry", box=box.ROUNDED, expand=True)
     tun_table.add_column("Tunnel", style="magenta")
+    tun_table.add_column("Type", style="cyan")
     tun_table.add_column("Iface", style="yellow")
     tun_table.add_column("Target", style="cyan")
     tun_table.add_column("Status", style="white")
@@ -202,7 +200,7 @@ def render_live_dashboard(snapshot: Dict[str, Any]) -> Group:
     tun_table.add_column("Total RX / TX", style="white", justify="right")
 
     if not snapshot["tunnels"]:
-        tun_table.add_row("-", "-", "-", "[yellow]No tunnels configured[/]", "-", "-", "-", "-")
+        tun_table.add_row("-", "-", "-", "-", "[yellow]No tunnels configured[/]", "-", "-", "-", "-")
     else:
         for t in snapshot["tunnels"]:
             if t["reachable"]:
@@ -222,9 +220,11 @@ def render_live_dashboard(snapshot: Dict[str, Any]) -> Group:
             else:
                 lat_str = f"[red]{lat:.1f} ms[/]"
 
+            ttype = str(t.get("type", "l2tpv3")).upper()
             total_str = f"{format_bytes(t['rx_bytes'])} / {format_bytes(t['tx_bytes'])}"
             tun_table.add_row(
                 t["name"],
+                ttype,
                 t["interface"],
                 str(t["remote_ip"]),
                 st_str,

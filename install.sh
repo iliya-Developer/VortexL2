@@ -5,7 +5,7 @@
 #
 # Usage:
 #   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh)
-#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.3.3
+#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.4.0
 #
 
 set -e
@@ -47,15 +47,6 @@ fi
 if ! command -v apt-get &> /dev/null; then
     echo -e "${RED}Error: This installer requires apt-get (Debian/Ubuntu)${NC}"
     exit 1
-fi
-
-# Preserve existing tunnel_mode on upgrade/reinstall (default: l2tpv3)
-TUNNEL_MODE="l2tpv3"
-if [ -f "$CONFIG_DIR/config.yaml" ]; then
-    EXISTING_TUNNEL_MODE=$(grep -E '^tunnel_mode:' "$CONFIG_DIR/config.yaml" | awk '{print $2}' | tr -d '"' | tr -d "'" || true)
-    case "$EXISTING_TUNNEL_MODE" in
-        l2tpv3|easytier) TUNNEL_MODE="$EXISTING_TUNNEL_MODE" ;;
-    esac
 fi
 
 # ============================================
@@ -269,7 +260,6 @@ if [ -f "$CONFIG_DIR/config.yaml" ]; then
 fi
 
 cat > "$CONFIG_DIR/config.yaml" << EOF
-tunnel_mode: $TUNNEL_MODE
 forward_mode: $EXISTING_FORWARD_MODE
 EOF
 chmod 600 "$CONFIG_DIR/config.yaml"
@@ -298,27 +288,21 @@ fi
 rm -f /etc/nftables.d/vortexl2-forward.nft 2>/dev/null || true
 rm -f /etc/sysctl.d/99-vortexl2-forward.conf 2>/dev/null || true
 
-if [ "$TUNNEL_MODE" = "l2tpv3" ]; then
-    systemctl enable vortexl2-tunnel.service 2>/dev/null || true
-else
-    systemctl disable vortexl2-tunnel.service 2>/dev/null || true
-fi
+systemctl enable vortexl2-tunnel.service 2>/dev/null || true
 systemctl enable vortexl2-forward-daemon.service 2>/dev/null || true
 
 echo -e "${YELLOW}Starting VortexL2 services...${NC}"
 
-if [ "$TUNNEL_MODE" = "l2tpv3" ]; then
-    systemctl restart vortexl2-tunnel.service 2>/dev/null || systemctl start vortexl2-tunnel.service 2>/dev/null || true
-    echo -e "${GREEN}  ✓ vortexl2-tunnel service started${NC}"
-elif [ "$TUNNEL_MODE" = "easytier" ]; then
-    for service in /etc/systemd/system/vortexl2-easytier-*.service; do
-        if [ -f "$service" ]; then
-            svc_name=$(basename "$service")
-            systemctl restart "$svc_name" 2>/dev/null || true
-            echo -e "${GREEN}  ✓ ${svc_name} restarted${NC}"
-        fi
-    done
-fi
+systemctl restart vortexl2-tunnel.service 2>/dev/null || systemctl start vortexl2-tunnel.service 2>/dev/null || true
+echo -e "${GREEN}  ✓ vortexl2-tunnel service started${NC}"
+
+for service in /etc/systemd/system/vortexl2-easytier-*.service; do
+    if [ -f "$service" ]; then
+        svc_name=$(basename "$service")
+        systemctl restart "$svc_name" 2>/dev/null || true
+        echo -e "${GREEN}  ✓ ${svc_name} restarted${NC}"
+    fi
+done
 
 systemctl restart vortexl2-forward-daemon.service 2>/dev/null || systemctl start vortexl2-forward-daemon.service 2>/dev/null || true
 echo -e "${GREEN}  ✓ vortexl2-forward-daemon service started (mode: ${EXISTING_FORWARD_MODE})${NC}"
@@ -336,15 +320,15 @@ fi
 echo ""
 echo -e "${GREEN}============================================${NC}"
 echo -e "${GREEN}  VortexL2 ${INSTALL_VERSION} Installation Complete!${NC}"
-echo -e "${GREEN}  Installed: L2TPv3 + EasyTier + Web Panel${NC}"
-echo -e "${GREEN}  Active Tunnel Mode: ${TUNNEL_MODE^^}${NC}"
+echo -e "${GREEN}  Engines: L2TPv3 + EasyTier (Simultaneous)${NC}"
+echo -e "${GREEN}  Web Panel + Port Forwarding Ready${NC}"
 echo -e "${GREEN}============================================${NC}"
 echo ""
 echo -e "${CYAN}Next steps:${NC}"
 echo -e "  1. Interactive TUI:  ${GREEN}sudo vortexl2${NC}"
 echo -e "  2. Web Panel (CLI):  ${GREEN}sudo vortexl2 web --port 8080${NC}"
 echo -e "  3. Web Panel (24/7): ${GREEN}sudo systemctl enable --now vortexl2-web.service${NC}"
-echo -e "  4. Switch L2TPv3 ↔ EasyTier anytime from the Web Panel or TUI"
+echo -e "  4. Create L2TPv3 & EasyTier tunnels simultaneously from Web Panel or TUI"
 echo ""
 echo -e "${RED}Security Note:${NC}"
 echo -e "  • L2TPv3 has NO built-in encryption (use IPsec/WireGuard or TLS inside)."

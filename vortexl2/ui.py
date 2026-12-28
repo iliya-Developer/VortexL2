@@ -164,20 +164,21 @@ def show_banner():
 
 
 def show_main_menu() -> str:
-    """Display L2TPv3 main menu and get user choice."""
+    """Display unified VortexL2 main menu (L2TPv3 + EasyTier) and get user choice."""
     menu_items = [
-        ("1", "Install/Verify Prerequisites"),
-        ("2", "Create Tunnel"),
+        ("1", "Install/Verify Prerequisites & TCP Optimization"),
+        ("2", "Create Tunnel (L2TPv3 / EasyTier)"),
         ("3", "Edit Tunnel"),
         ("4", "Delete Tunnel"),
         ("5", "List Tunnels"),
         ("6", "Live Monitor (Real-Time)"),
-        ("7", "Port Forwards (TCP/UDP)"),
-        ("8", "Health & Watchdog"),
-        ("9", "DNS Manager"),
-        ("10", "Switch Mode (L2TPv3 ↔ EasyTier)"),
-        ("11", "Web Panel (Start / Stop / Password)"),
-        ("12", "View Logs"),
+        ("7", "Restart Tunnel"),
+        ("8", "Port Forwards (TCP/UDP)"),
+        ("9", "Auto-Restart Schedules (Cron)"),
+        ("10", "Health & Watchdog"),
+        ("11", "DNS Manager"),
+        ("12", "Web Panel (Start / Stop / Password)"),
+        ("13", "View Logs"),
         ("0", "Exit"),
     ]
 
@@ -188,8 +189,23 @@ def show_main_menu() -> str:
     for opt, desc in menu_items:
         table.add_row(f"[{opt}]", desc)
 
-    console.print(Panel(table, title="[bold white]L2TPv3 Main Menu[/]", border_style="blue"))
+    console.print(Panel(table, title="[bold white]VortexL2 Main Menu (L2TPv3 + EasyTier)[/]", border_style="blue"))
     return Prompt.ask("\n[bold cyan]Select option[/]", default="0")
+
+
+def prompt_tunnel_type() -> Optional[str]:
+    """Prompt user to select tunnel engine type when creating a tunnel."""
+    console.print("\n[bold white]Select Tunnel Type:[/]")
+    console.print("  [bold cyan][1][/] [cyan]L2TPv3[/]   - Kernel L2TP Ethernet tunnel")
+    console.print("  [bold cyan][2][/] [magenta]EasyTier[/] - Encrypted Mesh VPN tunnel")
+    console.print("  [bold cyan][0][/] Cancel")
+
+    choice = Prompt.ask("\n[bold cyan]Select tunnel type[/]", default="1")
+    if choice == "1":
+        return "l2tpv3"
+    elif choice == "2":
+        return "easytier"
+    return None
 
 
 def show_forwards_menu(forward_mode: str = "none") -> str:

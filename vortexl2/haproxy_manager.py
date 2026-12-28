@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from vortexl2.config import get_active_mode_tunnels
+from vortexl2.config import get_all_configured_tunnels
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ defaults
     timeout server  50000ms
 
 """
-        tunnels = get_active_mode_tunnels()
+        tunnels = get_all_configured_tunnels()
         if not tunnels:
             return config
 
@@ -184,7 +184,7 @@ backend backend_{safe_name}_{port}
             return False
 
     def _port_used_by_other_tunnel(self, port: int) -> Optional[str]:
-        for tunnel in get_active_mode_tunnels():
+        for tunnel in get_all_configured_tunnels():
             if self.config and tunnel.name == self.config.name:
                 continue
             if port in (getattr(tunnel, "forwarded_ports", None) or []):
@@ -357,7 +357,7 @@ backend backend_{safe_name}_{port}
     def list_forwards(self) -> List[Dict]:
         """List all configured port forwards from active-mode tunnels."""
         forwards = []
-        for tunnel in get_active_mode_tunnels():
+        for tunnel in get_all_configured_tunnels():
             remote_ip = getattr(tunnel, "remote_forward_ip", None)
             if not remote_ip:
                 continue
@@ -415,7 +415,7 @@ backend backend_{safe_name}_{port}
 
     async def start_all_forwards(self) -> Tuple[bool, str]:
         """Start all configured port forwards from active-mode tunnels."""
-        tunnels = get_active_mode_tunnels()
+        tunnels = get_all_configured_tunnels()
         has_forwards = any(t.forwarded_ports for t in tunnels)
         if not has_forwards:
             return True, "No port forwards configured"

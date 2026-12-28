@@ -179,10 +179,6 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(min_length=4, max_length=128)
 
 
-class SwitchTunnelModeRequest(BaseModel):
-    tunnel_mode: str
-
-
 class SwitchForwardModeRequest(BaseModel):
     forward_mode: str
 
@@ -462,12 +458,15 @@ async def api_overview(user: str = Depends(require_auth)):
         snap["version"] = __version__
         snap["local_public_ip"] = get_local_ip()
         snap["host"] = _collect_host_metrics()
+        et_tunnels = EasyTierConfigManager().get_all_tunnels()
+        et_active = any(EasyTierManager(cfg).get_status()[0] for cfg in et_tunnels) if et_tunnels else False
         snap["tunnel_counts"] = {
             "l2tpv3": len(ConfigManager().list_tunnels()),
-            "easytier": len(EasyTierConfigManager().list_tunnels()),
+            "easytier": len(et_tunnels),
         }
         snap["services"] = {
             "tunnel": _service_state("vortexl2-tunnel.service"),
+            "easytier": "active" if et_active else "inactive",
             "forward_daemon": _service_state("vortexl2-forward-daemon.service"),
             "watchdog": _service_state("vortexl2-watchdog.service"),
             "haproxy": _service_state("haproxy.service"),
@@ -488,16 +487,18 @@ async def api_overview(user: str = Depends(require_auth)):
 @app.get("/api/network/defaults")
 async def api_network_defaults(side: str = "IRAN", mode: Optional[str] = None, user: str = Depends(require_auth)):
     def _build():
-        target_mode = mode or GlobalConfig().tunnel_mode
+        target_mode = (mode or "l2tpv3").lower().strip()
         detected_ip = get_local_ip() or ""
         free_subnets = suggest_free_subnets(count=4, prefix=30)
-        if target_mode == "easytier":
-            em = EasyTierConfigManager()
-            idx = len(em.list_tunnels()) + 1
+        cm = ConfigManager()
+        em = EasyTierConfigManager()
+        idx = len(cm.list_tunnels()) + len(em.list_tunnels()) + 1
+        name = f"tunnel{idx}"
+        while cm.tunnel_exists(name):
+            idx += 1
             name = f"tunnel{idx}"
-            while em.tunnel_exists(name):
-                idx += 1
-                name = f"tunnel{idx}"
+
+        if target_mode == "easytier":
             cfg = em.create_tunnel(name)
             parts = cfg.local_ip.split(".")
             prefix = ".".join(parts[:3])
@@ -517,12 +518,6 @@ async def api_network_defaults(side: str = "IRAN", mode: Optional[str] = None, u
                 "free_subnets": free_subnets,
             }
         else:
-            cm = ConfigManager()
-            idx = len(cm.list_tunnels()) + 1
-            name = f"tunnel{idx}"
-            while cm.tunnel_exists(name):
-                idx += 1
-                name = f"tunnel{idx}"
             cfg = cm.create_tunnel(name)
             iface_ip = cfg.interface_ip.split("/")[0]
             remote_fwd = cfg.remote_forward_ip
@@ -565,45 +560,8 @@ async def api_check_subnet(cidr: str, exclude_iface: Optional[str] = None, user:
 
 
 # ============================================
-# MODE SWITCHING
+# FORWARD MODE SWITCHING
 # ============================================
-
-@app.post("/api/mode/tunnel")
-async def api_switch_tunnel_mode(body: SwitchTunnelModeRequest, user: str = Depends(require_auth)):
-    target = body.tunnel_mode.lower().strip()
-    if target not in ("l2tpv3", "easytier"):
-        raise HTTPException(status_code=400, detail="Invalid tunnel mode")
-
-    def _switch():
-        current = GlobalConfig().tunnel_mode
-        if current == target:
-            return {"ok": True, "tunnel_mode": target, "message": f"Already in {target.upper()} mode"}
-
-        if target == "easytier":
-            from vortexl2.main import _ensure_easytier_binaries
-            if not _ensure_easytier_binaries():
-                raise HTTPException(status_code=500, detail="EasyTier binaries not found for this architecture")
-            for cfg in ConfigManager().get_all_tunnels():
-                TunnelManager(cfg).full_teardown()
-            subprocess.run(["systemctl", "stop", "vortexl2-tunnel.service"], capture_output=True)
-            subprocess.run(["systemctl", "disable", "vortexl2-tunnel.service"], capture_output=True)
-        else:
-            for cfg in EasyTierConfigManager().get_all_tunnels():
-                EasyTierManager(cfg).stop_tunnel()
-            repo_root = Path(__file__).resolve().parent.parent
-            svc_src = repo_root / "systemd" / "vortexl2-tunnel.service"
-            if svc_src.exists():
-                shutil.copy2(svc_src, "/etc/systemd/system/vortexl2-tunnel.service")
-                subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
-                subprocess.run(["systemctl", "enable", "vortexl2-tunnel.service"], capture_output=True)
-            TunnelManager(TunnelConfig("temp", auto_save=False)).load_kernel_modules()
-
-        GlobalConfig().tunnel_mode = target
-        _restart_forward_daemon_sync()
-        return {"ok": True, "tunnel_mode": target, "message": f"Switched to {target.upper()} mode"}
-
-    return await asyncio.to_thread(_switch)
-
 
 @app.post("/api/mode/forward")
 async def api_switch_forward_mode(body: SwitchForwardModeRequest, user: str = Depends(require_auth)):
@@ -680,6 +638,7 @@ async def api_create_l2tpv3(body: L2TPCreateRequest, user: str = Depends(require
         cfg.peer_session_id = body.peer_session_id
 
         tm = TunnelManager(cfg)
+        tm.load_kernel_modules()
         ok, msg = tm.full_setup()
         if not ok:
             tm.full_teardown()
@@ -824,6 +783,10 @@ async def api_create_easytier(body: EasyTierCreateRequest, user: str = Depends(r
         cfg._config["backup_peers"] = [p.strip() for p in body.backup_peers if p.strip()]
         cfg._config["external_node"] = body.external_node.strip() if body.external_node and body.external_node.strip() else None
 
+        from vortexl2.main import _ensure_easytier_binaries
+        if not _ensure_easytier_binaries():
+            raise HTTPException(status_code=500, detail="EasyTier binaries not found for this architecture")
+
         mgr = EasyTierManager(cfg)
         ok, msg = mgr.start_tunnel()
         if not ok:
@@ -918,10 +881,8 @@ async def api_restart_easytier(name: str, user: str = Depends(require_auth)):
 # PORT FORWARDS API
 # ============================================
 
-def _get_tunnel_for_active_mode(name: str):
-    if GlobalConfig().tunnel_mode == "easytier":
-        return EasyTierConfigManager().get_tunnel(name)
-    return ConfigManager().get_tunnel(name)
+def _get_tunnel_by_name(name: str):
+    return ConfigManager().get_tunnel(name) or EasyTierConfigManager().get_tunnel(name)
 
 
 @app.get("/api/forwards")
@@ -945,7 +906,7 @@ async def api_add_forwards(body: AddForwardsRequest, user: str = Depends(require
         mode = get_forward_mode()
         if mode == "none":
             raise HTTPException(status_code=400, detail="Port forwarding is disabled. Select a forward mode first.")
-        cfg = _get_tunnel_for_active_mode(body.tunnel_name)
+        cfg = _get_tunnel_by_name(body.tunnel_name)
         if not cfg:
             raise HTTPException(status_code=404, detail=f"Tunnel '{body.tunnel_name}' not found")
         mgr = get_forward_manager(cfg)
@@ -962,7 +923,7 @@ async def api_add_forwards(body: AddForwardsRequest, user: str = Depends(require
 @app.post("/api/forwards/remove")
 async def api_remove_forwards(body: RemoveForwardsRequest, user: str = Depends(require_auth)):
     def _remove():
-        cfg = _get_tunnel_for_active_mode(body.tunnel_name)
+        cfg = _get_tunnel_by_name(body.tunnel_name)
         if not cfg:
             raise HTTPException(status_code=404, detail=f"Tunnel '{body.tunnel_name}' not found")
         mgr = get_forward_manager(cfg)
@@ -1166,6 +1127,11 @@ async def api_logs(service: str = "vortexl2-forward-daemon.service", lines: int 
 
 if STATIC_DIR.exists() and (STATIC_DIR / "assets").exists():
     app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="assets")
+
+
+@app.api_route("/api/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+async def api_not_found(full_path: str):
+    return JSONResponse({"detail": "Not found"}, status_code=404)
 
 
 @app.get("/{full_path:path}")

@@ -16,7 +16,7 @@ import subprocess
 import time
 from typing import Dict, List, Optional, Tuple
 
-from vortexl2.config import GlobalConfig, get_active_mode_tunnels
+from vortexl2.config import ConfigManager, get_all_configured_tunnels
 from vortexl2.haproxy_manager import parse_ports_spec
 
 
@@ -84,7 +84,7 @@ class SocatManager:
     def _create_service_file(self, local_port: int, remote_ip: str, remote_port: int, proto: str = "tcp") -> Tuple[bool, str]:
         socat_bin = self._socat_bin() or "/usr/bin/socat"
         service_name = self._get_service_name(local_port, proto)
-        wants_line = "Wants=vortexl2-tunnel.service\n" if GlobalConfig().tunnel_mode == "l2tpv3" else ""
+        wants_line = "Wants=vortexl2-tunnel.service\n" if ConfigManager().list_tunnels() else ""
 
         if proto == "udp":
             socat_cmd = (
@@ -205,7 +205,7 @@ WantedBy=multi-user.target
         return False, f"{msg_tcp}; {msg_udp}"
 
     def _port_used_by_other_tunnel(self, port: int) -> Optional[str]:
-        for tunnel in get_active_mode_tunnels():
+        for tunnel in get_all_configured_tunnels():
             if self.config and tunnel.name == self.config.name:
                 continue
             if port in (getattr(tunnel, "forwarded_ports", None) or []):
@@ -293,7 +293,7 @@ WantedBy=multi-user.target
 
     def list_forwards(self) -> List[Dict]:
         forwards = []
-        for tunnel in get_active_mode_tunnels():
+        for tunnel in get_all_configured_tunnels():
             remote_ip = getattr(tunnel, "remote_forward_ip", None)
             if not remote_ip:
                 continue
@@ -320,7 +320,7 @@ WantedBy=multi-user.target
         return True, "Socat config valid (managed per service)"
 
     async def start_all_forwards(self) -> Tuple[bool, str]:
-        tunnels = get_active_mode_tunnels()
+        tunnels = get_all_configured_tunnels()
         count = 0
         errors = []
         seen_ports = set()

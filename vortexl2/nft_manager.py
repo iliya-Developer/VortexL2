@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import get_active_mode_tunnels
+from .config import get_all_configured_tunnels
 from .haproxy_manager import parse_ports_spec
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ class NftablesManager:
         _run_cmd(["sysctl", "-w", "net.ipv4.ip_forward=1"])
 
     def _get_all_tunnels(self) -> List[Any]:
-        return get_active_mode_tunnels()
+        return get_all_configured_tunnels()
 
     def _find_port_owner(self, port: int) -> Optional[str]:
         for t in self._get_all_tunnels():

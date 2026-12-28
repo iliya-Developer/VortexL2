@@ -454,7 +454,6 @@ def test_live_monitor_snapshot_rates_and_connections(isolated_dirs):
         counts = live_mod.count_active_port_connections([443, 8443, 2053])
     assert counts == {443: 2, 8443: 1, 2053: 0}
 
-    cfg_mod.GlobalConfig().tunnel_mode = "l2tpv3"
     cfg_mod.GlobalConfig().forward_mode = "none"
     cm = cfg_mod.ConfigManager()
     t = cm.create_tunnel("live-tun")
@@ -462,48 +461,77 @@ def test_live_monitor_snapshot_rates_and_connections(isolated_dirs):
     t.remote_ip = "2.2.2.2"
     t.save()
 
+    em = et_mod.EasyTierConfigManager()
+    e = em.create_tunnel("live-et")
+    e.peer_ip = "3.3.3.3"
+    e.save()
+
     with patch.object(live_mod, "get_interface_traffic", return_value=(1000, 2000)), \
-         patch.object(live_mod, "probe_tunnel_connectivity", return_value={"reachable": True, "latency_ms": 11.5, "rx_bytes": 1000, "tx_bytes": 2000}):
+         patch.object(live_mod, "probe_tunnel_connectivity", return_value={"reachable": True, "latency_ms": 11.5, "rx_bytes": 1000, "tx_bytes": 2000}), \
+         patch.object(et_mod.EasyTierManager, "get_status", return_value=(True, "Running")):
         snap, samples = live_mod.collect_live_snapshot({})
-    assert snap["tunnel_mode"] == "l2tpv3"
-    assert len(snap["tunnels"]) == 1
-    assert "live-tun" in samples
+    assert snap["engines"] == ["l2tpv3", "easytier"]
+    assert len(snap["tunnels"]) == 2
+    types_by_name = {row["name"]: row["type"] for row in snap["tunnels"]}
+    assert types_by_name == {"live-tun": "l2tpv3", "live-et": "easytier"}
+    assert "live-tun" in samples and "live-et" in samples
     rendered = live_mod.render_live_dashboard(snap)
     assert rendered is not None
 
 
 def test_cli_list_status_and_restart(isolated_dirs, capsys):
     import json
-    cfg_mod.GlobalConfig().tunnel_mode = "easytier"
     cfg_mod.GlobalConfig().forward_mode = "none"
+    cm = cfg_mod.ConfigManager()
+    l2 = cm.create_tunnel("cli-l2")
+    l2.local_ip = "1.1.1.1"
+    l2.remote_ip = "2.2.2.2"
+    l2.save()
+
     em = et_mod.EasyTierConfigManager()
     e = em.create_tunnel("cli-et")
     e.peer_ip = "9.9.9.9"
     e.backup_peers = ["8.8.8.8"]
     e.save()
 
-    with patch.object(et_mod.EasyTierManager, "get_status", return_value=(True, "Running")):
+    with patch.object(et_mod.EasyTierManager, "get_status", return_value=(True, "Running")), \
+         patch.object(tun_mod.TunnelManager, "check_tunnel_exists", return_value=True), \
+         patch.object(tun_mod.TunnelManager, "check_session_exists", return_value=True):
         rc = main_mod.cmd_list(as_json=True)
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["tunnel_mode"] == "easytier"
-    assert out["tunnels"][0]["name"] == "cli-et"
-    assert out["tunnels"][0]["backup_peers"] == ["8.8.8.8"]
+    assert out["engines"] == ["l2tpv3", "easytier"]
+    assert out["counts"] == {"l2tpv3": 1, "easytier": 1}
+    by_name = {t["name"]: t for t in out["tunnels"]}
+    assert by_name["cli-l2"]["type"] == "l2tpv3"
+    assert by_name["cli-et"]["type"] == "easytier"
+    assert by_name["cli-et"]["backup_peers"] == ["8.8.8.8"]
 
     fake_sc = subprocess.CompletedProcess(args=["systemctl"], returncode=0, stdout="active\n", stderr="")
     with patch.object(et_mod.EasyTierManager, "get_status", return_value=(True, "Running")), \
+         patch.object(tun_mod.TunnelManager, "check_tunnel_exists", return_value=True), \
+         patch.object(tun_mod.TunnelManager, "check_session_exists", return_value=True), \
          patch.object(live_mod, "probe_tunnel_connectivity", return_value={"reachable": True, "latency_ms": 9.2, "rx_bytes": 500, "tx_bytes": 600}), \
          patch.object(main_mod.subprocess, "run", return_value=fake_sc):
         rc2 = main_mod.cmd_status(as_json=True)
     assert rc2 == 0
     status_out = json.loads(capsys.readouterr().out)
     assert status_out["services"]["watchdog"] == "active"
+    assert len(status_out["tunnels"]) == 2
     assert status_out["tunnels"][0]["latency_ms"] == 9.2
 
-    with patch.object(et_mod.EasyTierManager, "restart_tunnel", return_value=(True, "restarted")) as mock_rst:
+    with patch.object(main_mod, "_ensure_easytier_binaries", return_value=True), \
+         patch.object(et_mod.EasyTierManager, "restart_tunnel", return_value=(True, "restarted")) as mock_rst:
         rc3 = main_mod.cmd_restart("cli-et")
     assert rc3 == 0
     mock_rst.assert_called_once()
+
+    with patch.object(tun_mod.TunnelManager, "full_teardown", return_value=(True, "down")), \
+         patch.object(tun_mod.TunnelManager, "load_kernel_modules", return_value=(True, "ok")), \
+         patch.object(tun_mod.TunnelManager, "full_setup", return_value=(True, "up")) as mock_l2_up:
+        rc4 = main_mod.cmd_restart("cli-l2")
+    assert rc4 == 0
+    mock_l2_up.assert_called_once()
 
 
 def test_web_panel_auth_api_and_static_spa(isolated_dirs, monkeypatch):
@@ -542,7 +570,13 @@ def test_web_panel_auth_api_and_static_spa(isolated_dirs, monkeypatch):
 
     r_ov = client.get("/api/overview")
     assert r_ov.status_code == 200
-    assert "tunnel_mode" in r_ov.json()
+    ov_json = r_ov.json()
+    assert ov_json["engines"] == ["l2tpv3", "easytier"]
+    assert "tunnel_counts" in ov_json
+    assert "easytier" in ov_json["services"]
+
+    # Mode switch endpoint removed (both engines run simultaneously)
+    assert client.post("/api/mode/tunnel", json={"tunnel_mode": "easytier"}).status_code == 404
 
     r_def = client.get("/api/network/defaults?side=IRAN&mode=easytier")
     assert r_def.status_code == 200
@@ -556,3 +590,46 @@ def test_web_panel_auth_api_and_static_spa(isolated_dirs, monkeypatch):
     assert r_pw.status_code == 200
     client.post("/api/auth/logout")
     assert client.post("/api/auth/login", json={"username": "admin", "password": "new-pass-99"}).status_code == 200
+
+
+def test_simultaneous_l2tp_and_easytier_forwards_and_apply(isolated_dirs, tmp_path, monkeypatch):
+    cfg_mod.GlobalConfig().forward_mode = "nftables"
+    cm = cfg_mod.ConfigManager()
+    l2 = cm.create_tunnel("mix-l2")
+    l2.local_ip = "1.1.1.1"
+    l2.remote_ip = "2.2.2.2"
+    l2.save()
+
+    em = et_mod.EasyTierConfigManager()
+    et = em.create_tunnel("mix-et")
+    et.peer_ip = "3.3.3.3"
+    et.save()
+
+    rules_file = tmp_path / "vortexl2-forward.nft"
+    monkeypatch.setattr(nft_mod, "NFT_RULES_FILE", rules_file)
+
+    nm_l2 = nft_mod.NftablesManager(l2)
+    nm_et = nft_mod.NftablesManager(et)
+    with patch.object(nm_l2, "is_available", return_value=True), \
+         patch.object(nm_et, "is_available", return_value=True), \
+         patch.object(nft_mod, "_run_cmd", return_value=(True, "", "")):
+        ok1, _ = nm_l2.create_forward(443, protocol="tcp")
+        ok2, _ = nm_et.create_forward(8443, protocol="udp")
+        # Cross-engine duplicate port must be rejected
+        ok_dup, msg_dup = nm_et.create_forward(443, protocol="tcp")
+
+    assert ok1 and ok2
+    assert not ok_dup and "mix-l2" in msg_dup
+    ruleset = rules_file.read_text()
+    assert "tcp dport 443 dnat to 10.30.30.2:443" in ruleset
+    assert "udp dport 8443 dnat to 10.155.155.2:8443" in ruleset
+
+    # cmd_apply applies both L2TPv3 and EasyTier simultaneously
+    with patch.object(tun_mod.TunnelManager, "load_kernel_modules", return_value=(True, "ok")), \
+         patch.object(tun_mod.TunnelManager, "full_setup", return_value=(True, "l2 ok")) as mock_l2, \
+         patch.object(main_mod, "_ensure_easytier_binaries", return_value=True), \
+         patch.object(et_mod.EasyTierManager, "start_tunnel", return_value=(True, "et ok")) as mock_et:
+        rc = main_mod.cmd_apply()
+    assert rc == 0
+    mock_l2.assert_called_once()
+    mock_et.assert_called_once()

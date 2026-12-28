@@ -512,10 +512,12 @@ class ConfigManager:
         return value in used[field_map[field]]
 
 
+def get_all_configured_tunnels() -> List[Any]:
+    """Return all configured tunnels across both L2TPv3 and EasyTier simultaneously."""
+    from .easytier_manager import EasyTierConfigManager
+    return ConfigManager().get_all_tunnels() + EasyTierConfigManager().get_all_tunnels()
+
+
 def get_active_mode_tunnels() -> List[Any]:
-    """Return tunnel configs matching the active global tunnel_mode."""
-    mode = GlobalConfig().tunnel_mode
-    if mode == "easytier":
-        from .easytier_manager import EasyTierConfigManager
-        return EasyTierConfigManager().get_all_tunnels()
-    return ConfigManager().get_all_tunnels()
+    """Backward-compatible alias returning all configured L2TPv3 and EasyTier tunnels."""
+    return get_all_configured_tunnels()
