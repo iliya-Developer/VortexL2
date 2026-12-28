@@ -1,21 +1,19 @@
 #!/bin/bash
 #
 # VortexL2 Uninstaller
-# L2TPv3 Tunnel Manager for Ubuntu/Debian
+# L2TPv3 & EasyTier Tunnel Manager for Ubuntu/Debian
 #
 # Usage: bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/uninstall.sh)
 #
 
 set -e
 
-# Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Configuration
 INSTALL_DIR="/opt/vortexl2"
 BIN_PATH="/usr/local/bin/vortexl2"
 SYSTEMD_DIR="/etc/systemd/system"
@@ -30,23 +28,27 @@ cat << 'EOF'
   \ \  / /__  _ __| |_ _____  _| |      ) |
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
-     \/ \___/|_|   \__\___/_/\_\______|____|
+     \/ \___/|_|   \__\\___/_/\_\______|____|
 EOF
 echo -e "${NC}"
 echo -e "${RED}VortexL2 Uninstaller${NC}"
 echo ""
 
-# Check root
 if [ "$EUID" -ne 0 ]; then
     echo -e "${RED}Error: Please run as root (use sudo)${NC}"
     exit 1
 fi
 
-# Confirm uninstall
 echo -e "${YELLOW}This will completely remove VortexL2 from your system.${NC}"
 echo -e "${YELLOW}Your tunnel configurations will be deleted!${NC}"
 echo ""
-read -p "Are you sure you want to continue? (yes/no): " confirm
+if [ -t 0 ]; then
+    read -r -p "Are you sure you want to continue? (yes/no): " confirm
+elif [ -r /dev/tty ]; then
+    read -r -p "Are you sure you want to continue? (yes/no): " confirm < /dev/tty
+else
+    confirm="no"
+fi
 
 if [[ "$confirm" != "yes" && "$confirm" != "YES" && "$confirm" != "y" ]]; then
     echo -e "${GREEN}Uninstall cancelled.${NC}"
@@ -55,75 +57,92 @@ fi
 
 echo ""
 
-# Stop services
-echo -e "${YELLOW}[1/6] Stopping VortexL2 services...${NC}"
+# 1. Tear down active L2TPv3 tunnels/sessions cleanly
+echo -e "${YELLOW}[1/7] Tearing down active tunnels and services...${NC}"
+if [ -d "$INSTALL_DIR/vortexl2" ] && command -v python3 &> /dev/null; then
+    PYTHONPATH="$INSTALL_DIR" python3 - << 'PY' 2>/dev/null || true
+from vortexl2.config import ConfigManager
+from vortexl2.tunnel import TunnelManager
+for cfg in ConfigManager().get_all_tunnels():
+    TunnelManager(cfg).full_teardown()
+PY
+fi
+
 systemctl stop vortexl2-tunnel.service 2>/dev/null || true
 systemctl stop vortexl2-forward-daemon.service 2>/dev/null || true
+systemctl stop vortexl2-watchdog.service 2>/dev/null || true
 systemctl stop haproxy.service 2>/dev/null || true
-# Stop any socat services
-systemctl stop 'vortexl2-socat-*.service' 2>/dev/null || true
-pkill -f 'socat.*TCP-LISTEN' 2>/dev/null || true
+
+for svc in "$SYSTEMD_DIR"/vortexl2-socat-*.service; do
+    if [ -f "$svc" ]; then
+        svc_name=$(basename "$svc")
+        systemctl stop "$svc_name" 2>/dev/null || true
+        systemctl disable "$svc_name" 2>/dev/null || true
+    fi
+done
 echo -e "${GREEN}  ✓ Services stopped${NC}"
 
-# Stop and remove EasyTier
-echo -e "${YELLOW}[2/6] Stopping and removing EasyTier...${NC}"
-# Stop all EasyTier services
-for svc in $(systemctl list-units --all --plain --no-legend 'vortexl2-easytier-*.service' 2>/dev/null | awk '{print $1}'); do
-    systemctl stop "$svc" 2>/dev/null || true
-    systemctl disable "$svc" 2>/dev/null || true
+# 2. Stop and remove EasyTier
+echo -e "${YELLOW}[2/7] Stopping and removing EasyTier...${NC}"
+for svc in "$SYSTEMD_DIR"/vortexl2-easytier-*.service; do
+    if [ -f "$svc" ]; then
+        svc_name=$(basename "$svc")
+        systemctl stop "$svc_name" 2>/dev/null || true
+        systemctl disable "$svc_name" 2>/dev/null || true
+    fi
 done
-# Kill any remaining easytier processes
-pkill -f 'easytier-core' 2>/dev/null || true
-pkill -f 'easytier-cli' 2>/dev/null || true
-# Remove EasyTier binaries
-rm -f /usr/local/bin/easytier-core
-rm -f /usr/local/bin/easytier-cli
-# Remove EasyTier service files
+pkill -9 -x easytier-core 2>/dev/null || true
+pkill -9 -x easytier-cli 2>/dev/null || true
+rm -f /usr/local/bin/easytier-core /usr/local/bin/easytier-cli
 rm -f "$SYSTEMD_DIR"/vortexl2-easytier-*.service
 echo -e "${GREEN}  ✓ EasyTier removed${NC}"
 
-# Remove DNS Manager
-echo -e "${YELLOW}[3/7] Removing DNS Manager...${NC}"
+# 3. Remove DNS Manager & Cron jobs
+echo -e "${YELLOW}[3/7] Removing DNS Manager and cron jobs...${NC}"
 rm -f /usr/local/bin/vortexl2-dns-check
 rm -f /etc/cron.d/vortexl2-dns
-echo -e "${GREEN}  ✓ DNS Manager removed${NC}"
+if command -v crontab &> /dev/null; then
+    (crontab -l 2>/dev/null | grep -v 'vortexl2-forward-daemon' | grep -v 'vortexl2-easytier' | crontab -) 2>/dev/null || true
+fi
+echo -e "${GREEN}  ✓ DNS Manager and cron jobs removed${NC}"
 
-# Disable services
+# 4. Disable services & restore HAProxy backup if present
 echo -e "${YELLOW}[4/7] Disabling VortexL2 services...${NC}"
 systemctl disable vortexl2-tunnel.service 2>/dev/null || true
 systemctl disable vortexl2-forward-daemon.service 2>/dev/null || true
-systemctl disable haproxy.service 2>/dev/null || true
+systemctl disable vortexl2-watchdog.service 2>/dev/null || true
+if [ -f /etc/haproxy/haproxy.cfg.bak ]; then
+    mv /etc/haproxy/haproxy.cfg.bak /etc/haproxy/haproxy.cfg
+fi
 echo -e "${GREEN}  ✓ Services disabled${NC}"
 
-# Remove systemd service files
+# 5. Remove systemd service files & sysctl/modules config
 echo -e "${YELLOW}[5/7] Removing systemd service files...${NC}"
 rm -f "$SYSTEMD_DIR/vortexl2-tunnel.service"
 rm -f "$SYSTEMD_DIR/vortexl2-forward-daemon.service"
+rm -f "$SYSTEMD_DIR/vortexl2-watchdog.service"
 rm -f "$SYSTEMD_DIR/vortexl2-forward@.service"
 rm -f "$SYSTEMD_DIR"/vortexl2-socat-*.service
 rm -f /etc/modules-load.d/vortexl2.conf
+rm -f /etc/sysctl.d/99-vortexl2.conf
 systemctl daemon-reload
 echo -e "${GREEN}  ✓ Service files removed${NC}"
 
-# Remove VortexL2 files
+# 6. Remove VortexL2 files
 echo -e "${YELLOW}[6/7] Removing VortexL2 files...${NC}"
 rm -rf "$INSTALL_DIR"
 rm -f "$BIN_PATH"
 echo -e "${GREEN}  ✓ Installation files removed${NC}"
 
-# Remove configuration and data
+# 7. Remove configuration and data
 echo -e "${YELLOW}[7/7] Removing configuration and data...${NC}"
-rm -rf "$CONFIG_DIR"
-rm -rf "$LOG_DIR"
-rm -rf "$DATA_DIR"
+rm -rf "$CONFIG_DIR" "$LOG_DIR" "$DATA_DIR"
 echo -e "${GREEN}  ✓ Configuration removed${NC}"
 
 echo ""
 echo -e "${GREEN}============================================${NC}"
 echo -e "${GREEN}  VortexL2 Uninstallation Complete!${NC}"
 echo -e "${GREEN}============================================${NC}"
-echo ""
-echo -e "${CYAN}VortexL2 has been successfully removed.${NC}"
 echo ""
 echo -e "${YELLOW}Note: HAProxy was NOT removed (you may be using it for other purposes).${NC}"
 echo -e "${YELLOW}To remove HAProxy: sudo apt remove haproxy${NC}"

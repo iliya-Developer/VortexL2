@@ -11,7 +11,7 @@ A modular, production-quality CLI tool for managing L2TPv3 or EasyTier mesh tunn
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.0.0
+                                    v4.0.1
 ```
 
 ## ✨ Features
