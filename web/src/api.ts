@@ -25,12 +25,31 @@ export interface ForwardItem {
   connections?: number;
 }
 
+export interface HostMetrics {
+  hostname: string;
+  cpu_percent: number;
+  cpu_cores: number;
+  mem_percent: number;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  disk_percent: number;
+  disk_used_bytes: number;
+  disk_total_bytes: number;
+  uptime_seconds: number;
+  load_avg: string;
+}
+
 export interface OverviewResponse {
   version: string;
   tunnel_mode: "l2tpv3" | "easytier";
   forward_mode: "none" | "haproxy" | "socat" | "nftables";
   timestamp: string;
   local_public_ip: string | null;
+  host?: HostMetrics;
+  tunnel_counts?: {
+    l2tpv3: number;
+    easytier: number;
+  };
   tunnels: TunnelTelemetry[];
   forwards: ForwardItem[];
   services: {
@@ -96,4 +115,14 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatUptime(seconds: number): string {
+  if (!seconds || seconds <= 0) return "0m";
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
 }

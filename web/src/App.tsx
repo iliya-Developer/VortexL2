@@ -23,8 +23,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { apiFetch, copyToClipboard, formatBytes, OverviewResponse } from "./api";
+import { apiFetch, copyToClipboard, formatBytes, formatUptime, OverviewResponse } from "./api";
 import { Lang, translations } from "./i18n";
+import { HudBackdrop } from "./components/HudBackdrop";
+import { LiveTopologyMap } from "./components/LiveTopologyMap";
+import { RadialGauge } from "./components/RadialGauge";
 import { ThroughputChart, TrafficPoint } from "./components/ThroughputChart";
 import { TunnelModal } from "./components/TunnelModal";
 
@@ -56,11 +59,13 @@ export function App() {
   const [history, setHistory] = useState<TrafficPoint[]>([]);
   const [l2tpTunnels, setL2tpTunnels] = useState<Record<string, any>[]>([]);
   const [etTunnels, setEtTunnels] = useState<Record<string, any>[]>([]);
+  const [tunnelViewMode, setTunnelViewMode] = useState<"l2tpv3" | "easytier">("l2tpv3");
 
   // Modals
   const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
+  const [tunnelModalMode, setTunnelModalMode] = useState<"l2tpv3" | "easytier">("l2tpv3");
   const [editTunnelObj, setEditTunnelObj] = useState<Record<string, any> | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ name: string; mode: "l2tpv3" | "easytier" } | null>(null);
 
   // Forwards form
   const [fwdTunnel, setFwdTunnel] = useState("");
@@ -135,20 +140,18 @@ export function App() {
     }
   }, [fwdTunnel]);
 
-  const refreshTunnels = useCallback(async (mode?: "l2tpv3" | "easytier") => {
-    const activeMode = mode || overview?.tunnel_mode || "l2tpv3";
+  const refreshTunnels = useCallback(async () => {
     try {
-      if (activeMode === "easytier") {
-        const res = await apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/easytier");
-        setEtTunnels(res.tunnels);
-      } else {
-        const res = await apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/l2tpv3");
-        setL2tpTunnels(res.tunnels);
-      }
+      const [etRes, l2Res] = await Promise.all([
+        apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/easytier").catch(() => ({ tunnels: [] })),
+        apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/l2tpv3").catch(() => ({ tunnels: [] })),
+      ]);
+      setEtTunnels(etRes.tunnels || []);
+      setL2tpTunnels(l2Res.tunnels || []);
     } catch {
       // ignore
     }
-  }, [overview?.tunnel_mode]);
+  }, []);
 
   const refreshDns = useCallback(async () => {
     try {
@@ -187,8 +190,14 @@ export function App() {
   }, [authenticated, liveEnabled, refreshOverview]);
 
   useEffect(() => {
+    if (overview?.tunnel_mode) {
+      setTunnelViewMode(overview.tunnel_mode);
+    }
+  }, [overview?.tunnel_mode]);
+
+  useEffect(() => {
     if (!authenticated) return;
-    if (tab === "tunnels") refreshTunnels();
+    if (tab === "tunnels" || tab === "overview") refreshTunnels();
     if (tab === "dns") refreshDns();
     if (tab === "logs") refreshLogs();
   }, [authenticated, tab, overview?.tunnel_mode, refreshTunnels, refreshDns, refreshLogs]);
@@ -216,17 +225,18 @@ export function App() {
     setAuthenticated(false);
   };
 
-  const handleSwitchTunnelMode = async () => {
+  const handleSwitchTunnelMode = async (explicitTarget?: "l2tpv3" | "easytier") => {
     if (!overview) return;
-    const target = overview.tunnel_mode === "l2tpv3" ? "easytier" : "l2tpv3";
+    const target = explicitTarget || (overview.tunnel_mode === "l2tpv3" ? "easytier" : "l2tpv3");
     try {
       const res = await apiFetch<{ message: string }>("/api/mode/tunnel", {
         method: "POST",
         body: JSON.stringify({ tunnel_mode: target }),
       });
       pushToast("positive", res.message);
+      setTunnelViewMode(target);
       await refreshOverview();
-      await refreshTunnels(target);
+      await refreshTunnels();
     } catch (err: any) {
       pushToast("negative", err.message);
     }
@@ -246,8 +256,8 @@ export function App() {
     }
   };
 
-  const handleRestartTunnel = async (name: string) => {
-    const mode = overview?.tunnel_mode || "l2tpv3";
+  const handleRestartTunnel = async (name: string, explicitMode?: "l2tpv3" | "easytier") => {
+    const mode = explicitMode || overview?.tunnel_mode || "l2tpv3";
     try {
       const res = await apiFetch<{ message: string }>(`/api/tunnels/${mode}/${encodeURIComponent(name)}/restart`, {
         method: "POST",
@@ -262,11 +272,11 @@ export function App() {
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
-    const mode = overview?.tunnel_mode || "l2tpv3";
     try {
-      const res = await apiFetch<{ message: string }>(`/api/tunnels/${mode}/${encodeURIComponent(deleteTarget)}`, {
-        method: "DELETE",
-      });
+      const res = await apiFetch<{ message: string }>(
+        `/api/tunnels/${deleteTarget.mode}/${encodeURIComponent(deleteTarget.name)}`,
+        { method: "DELETE" }
+      );
       pushToast("positive", res.message);
       setDeleteTarget(null);
       await refreshOverview();
@@ -404,16 +414,21 @@ export function App() {
 
   if (!authChecked) {
     return (
-      <div className="login-wrap">
-        <div className="glass-card" style={{ padding: 24 }}>Loading VortexL2...</div>
-      </div>
+      <>
+        <HudBackdrop />
+        <div className="login-wrap">
+          <div className="glass-card" style={{ padding: 24 }}>Loading VortexL2...</div>
+        </div>
+      </>
     );
   }
 
   if (!authenticated) {
     return (
-      <div className="login-wrap">
-        <div className="glass-card-strong login-card">
+      <>
+        <HudBackdrop />
+        <div className="login-wrap">
+          <div className="glass-card-strong login-card">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
               <div className="brand-mark">
@@ -477,6 +492,7 @@ export function App() {
           </form>
         </div>
       </div>
+      </>
     );
   }
 
@@ -558,10 +574,15 @@ export function App() {
     </>
   );
 
-  const activeTunnelList = overview?.tunnel_mode === "easytier" ? etTunnels : l2tpTunnels;
+  const activeTunnelList = tunnelViewMode === "easytier" ? etTunnels : l2tpTunnels;
+  const host = overview?.host;
+  const peakMbps = history.reduce((m, p) => Math.max(m, p.rxMbps + p.txMbps), 0);
+  const tunnelHealthPct = totalTunnelsCount > 0 ? Math.round((activeTunnelsCount / totalTunnelsCount) * 100) : 0;
 
   return (
-    <div className="app-shell">
+    <>
+      <HudBackdrop />
+      <div className="app-shell">
       <aside className="sidebar">{renderSidebarContent(false)}</aside>
 
       {drawerOpen && (
@@ -592,18 +613,26 @@ export function App() {
             <>
               <div className="page-header">
                 <div>
-                  <h1 className="page-title">{t.navOverview}</h1>
+                  <div className="page-title-row">
+                    <span className="page-marker" aria-hidden="true" />
+                    <h1 className="page-title">{t.navOverview}</h1>
+                  </div>
                   <p className="page-subtitle">
+                    <span className="mono">{host?.hostname || "vortex"}</span> ·{" "}
                     <span className="mono">{overview?.local_public_ip || "0.0.0.0"}</span> ·{" "}
                     <span className="mono">{overview?.timestamp || "--:--:--"}</span>
                   </p>
                 </div>
                 <div className="header-actions">
+                  <span className="live-tag ltr-isolate">
+                    <span className="live-pulse" />
+                    {liveEnabled ? "SYSTEM // LIVE" : "SYSTEM // PAUSED"}
+                  </span>
                   <button type="button" className="btn" onClick={() => setLiveEnabled(!liveEnabled)}>
                     {liveEnabled ? <Pause size={14} /> : <Play size={14} />}
                     <span>{liveEnabled ? t.liveOn : t.livePaused}</span>
                   </button>
-                  <button type="button" className="btn" onClick={handleSwitchTunnelMode}>
+                  <button type="button" className="btn" onClick={() => handleSwitchTunnelMode()}>
                     <ArrowLeftRight size={14} />
                     <span>{t.switchMode}</span>
                   </button>
@@ -612,6 +641,7 @@ export function App() {
                     className="btn btn-primary"
                     onClick={() => {
                       setEditTunnelObj(null);
+                      setTunnelModalMode(overview?.tunnel_mode || "l2tpv3");
                       setTunnelModalOpen(true);
                     }}
                   >
@@ -621,57 +651,96 @@ export function App() {
                 </div>
               </div>
 
-              <section className="glass-card kpi-strip">
-                <div className="kpi-cell">
-                  <span className="kpi-label">{t.activeTunnels}</span>
-                  <span className="kpi-value">
-                    <span className="num">{activeTunnelsCount} / {totalTunnelsCount}</span>
-                  </span>
-                  <span className="kpi-sub"><span className="mono">{(overview?.tunnel_mode || "l2tpv3").toUpperCase()}</span></span>
+              <section className="grid grid-4">
+                <div className="glass-card gauge-card">
+                  <RadialGauge percent={host?.cpu_percent ?? 0} color="#a855f7" label={t.cpuLabel} />
+                  <div className="gauge-meta">
+                    <span className="kpi-label">{t.cpuLabel}</span>
+                    <span className="kpi-value">
+                      <span className="num">{host?.cpu_cores ?? 1}</span> {t.coresUnit}
+                    </span>
+                    <span className="kpi-sub">
+                      {t.loadLabel} <span className="num">{host?.load_avg?.split("·")[0]?.trim() || "0.00"}</span>
+                    </span>
+                  </div>
                 </div>
-                <div className="kpi-cell">
-                  <span className="kpi-label">{t.liveThroughput}</span>
-                  <span className="kpi-value">
-                    <span className="num">{(totalRxMbps + totalTxMbps).toFixed(2)} Mbps</span>
-                  </span>
-                  <span className="kpi-sub">
-                    <span className="num">RX {totalRxMbps.toFixed(2)} · TX {totalTxMbps.toFixed(2)}</span>
-                  </span>
+
+                <div className="glass-card gauge-card">
+                  <RadialGauge percent={host?.mem_percent ?? 0} color="#22d3ee" label={t.memoryLabel} />
+                  <div className="gauge-meta">
+                    <span className="kpi-label">{t.memoryLabel}</span>
+                    <span className="kpi-value">
+                      <span className="num">{formatBytes(host?.mem_used_bytes ?? 0)}</span>
+                    </span>
+                    <span className="kpi-sub">
+                      {t.ofLabel} <span className="num">{formatBytes(host?.mem_total_bytes ?? 0)}</span>
+                    </span>
+                  </div>
                 </div>
-                <div className="kpi-cell">
-                  <span className="kpi-label">{t.avgLatency}</span>
-                  <span className="kpi-value">
-                    <span className="num">{avgLatency !== null ? `${avgLatency.toFixed(1)} ms` : "-"}</span>
-                  </span>
-                  <span className="kpi-sub"><span className="ltr-isolate">ICMP RTT</span></span>
+
+                <div className="glass-card gauge-card">
+                  <RadialGauge percent={host?.disk_percent ?? 0} color="#e879f9" label={t.diskLabel} />
+                  <div className="gauge-meta">
+                    <span className="kpi-label">{t.diskLabel}</span>
+                    <span className="kpi-value">
+                      <span className="num">{formatBytes(host?.disk_used_bytes ?? 0)}</span>
+                    </span>
+                    <span className="kpi-sub">
+                      {t.ofLabel} <span className="num">{formatBytes(host?.disk_total_bytes ?? 0)}</span>
+                    </span>
+                  </div>
                 </div>
-                <div className="kpi-cell">
-                  <span className="kpi-label">{t.activeForwards}</span>
-                  <span className="kpi-value">
-                    <span className="num">{activeForwardsCount} / {totalForwardsCount}</span>
-                  </span>
-                  <span className="kpi-sub"><span className="mono">{(overview?.forward_mode || "none").toUpperCase()}</span></span>
+
+                <div className="glass-card gauge-card">
+                  <RadialGauge
+                    percent={tunnelHealthPct}
+                    color={activeTunnelsCount === totalTunnelsCount && totalTunnelsCount > 0 ? "#34d399" : "#fbbf24"}
+                    label={t.tunnelHealthLabel}
+                  />
+                  <div className="gauge-meta">
+                    <span className="kpi-label">{t.tunnelHealthLabel}</span>
+                    <span className="kpi-value">
+                      <span className="num">{activeTunnelsCount} / {totalTunnelsCount}</span>
+                    </span>
+                    <span className="kpi-sub">
+                      <span className="num">
+                        {avgLatency !== null ? `${avgLatency.toFixed(1)} ms` : "-"} · {formatUptime(host?.uptime_seconds ?? 0)}
+                      </span>
+                    </span>
+                  </div>
                 </div>
               </section>
 
               <div className="grid grid-overview">
                 <section className="glass-card">
                   <div className="page-header" style={{ marginBottom: 12 }}>
-                    <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.throughputTitle}</h2>
+                    <div>
+                      <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.throughputTitle}</h2>
+                      <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                        <bdi>{t.totalLabel}: <span className="num">{(totalRxMbps + totalTxMbps).toFixed(2)} Mbps</span></bdi>
+                        {" · "}
+                        <bdi>{t.peakLabel}: <span className="num">{peakMbps.toFixed(2)} Mbps</span></bdi>
+                      </div>
+                    </div>
                     <div className="ltr-isolate" style={{ display: "flex", gap: 12, fontSize: 12, color: "var(--ink-secondary)" }}>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                        <span className="dot" style={{ color: "#34d399" }} /> RX Mbps
+                        <span className="dot" style={{ color: "#34d399" }} /> RX {totalRxMbps.toFixed(1)}M
                       </span>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                        <span className="dot" style={{ color: "#a855f7" }} /> TX Mbps
+                        <span className="dot" style={{ color: "#22d3ee" }} /> TX {totalTxMbps.toFixed(1)}M
                       </span>
                     </div>
                   </div>
                   <ThroughputChart points={history} />
                 </section>
 
-                <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.servicesTitle}</h2>
+                <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="page-header" style={{ marginBottom: 2 }}>
+                    <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.servicesTitle}</h2>
+                    <span className="pill pill-accent mono">
+                      FWD: {(overview?.forward_mode || "none").toUpperCase()} ({activeForwardsCount}/{totalForwardsCount})
+                    </span>
+                  </div>
                   {[
                     { label: "Forward Daemon", state: overview?.services.forward_daemon || "inactive" },
                     { label: "Watchdog", state: overview?.services.watchdog || "inactive" },
@@ -686,19 +755,50 @@ export function App() {
                         justifyContent: "space-between",
                         padding: "10px 12px",
                         borderRadius: 12,
-                        background: "rgba(18, 14, 31, 0.45)",
+                        background: "rgba(10, 9, 20, 0.56)",
                         border: "1px solid var(--glass-border)",
                       }}
                     >
-                      <span style={{ fontSize: 13, fontWeight: 500 }}>{svc.label}</span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+                        <span className={`status-diamond ${svc.state === "active" ? "ok" : "down"}`} />
+                        <span style={{ fontSize: 13, fontWeight: 500 }}>{svc.label}</span>
+                      </div>
                       <span className={`pill ${svc.state === "active" ? "pill-positive" : "pill-neutral"}`}>
-                        <span className="dot" />
                         {svc.state === "active" ? t.stateActive : t.stateInactive}
                       </span>
                     </div>
                   ))}
                 </section>
               </div>
+
+              <section className="glass-card">
+                <div className="page-header" style={{ marginBottom: 10 }}>
+                  <div className="page-title-row">
+                    <span className="page-marker" aria-hidden="true" />
+                    <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t.topologyTitle}</h2>
+                  </div>
+                  <span className="kpi-label ltr-isolate">{t.topologyTag}</span>
+                </div>
+                <LiveTopologyMap
+                  tunnels={overview?.tunnels || []}
+                  hostname={host?.hostname || "vortex"}
+                  publicIp={overview?.local_public_ip || null}
+                  tunnelMode={overview?.tunnel_mode || "l2tpv3"}
+                  thisServerLabel={t.thisServer}
+                  noTunnelsLabel={t.noTunnels}
+                  onSelectTunnel={(tunName) => {
+                    const list = overview?.tunnel_mode === "easytier" ? etTunnels : l2tpTunnels;
+                    const found = list.find((x) => x.name === tunName);
+                    if (found) {
+                      setEditTunnelObj(found);
+                      setTunnelModalMode(overview?.tunnel_mode || "l2tpv3");
+                      setTunnelModalOpen(true);
+                    } else {
+                      setTab("tunnels");
+                    }
+                  }}
+                />
+              </section>
 
               <section className="glass-card">
                 <div className="page-header" style={{ marginBottom: 12 }}>
@@ -724,7 +824,12 @@ export function App() {
                       <tbody>
                         {overview.tunnels.map((tun) => (
                           <tr key={tun.name}>
-                            <td style={{ fontWeight: 600 }}>{tun.name}</td>
+                            <td style={{ fontWeight: 600 }}>
+                              <div style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
+                                <span className={`status-diamond ${tun.reachable ? "ok" : tun.running ? "warn" : "down"}`} />
+                                <span>{tun.name}</span>
+                              </div>
+                            </td>
                             <td><span className="mono">{tun.interface}</span></td>
                             <td><span className="mono">{tun.remote_ip}</span></td>
                             <td>
@@ -761,20 +866,46 @@ export function App() {
             <>
               <div className="page-header">
                 <div>
-                  <h1 className="page-title">
-                    {t.navTunnels} ({(overview?.tunnel_mode || "l2tpv3").toUpperCase()})
-                  </h1>
+                  <div className="page-title-row">
+                    <span className="page-marker" aria-hidden="true" />
+                    <h1 className="page-title">{t.navTunnels}</h1>
+                  </div>
                 </div>
                 <div className="header-actions">
-                  <button type="button" className="btn" onClick={handleSwitchTunnelMode}>
-                    <ArrowLeftRight size={14} />
-                    <span>{t.switchMode}</span>
-                  </button>
+                  <div className="seg-control" role="group" aria-label={t.engineLabel}>
+                    <button
+                      type="button"
+                      className={`seg-btn ${tunnelViewMode === "l2tpv3" ? "active" : ""}`}
+                      onClick={() => setTunnelViewMode("l2tpv3")}
+                    >
+                      <span>L2TPv3</span>
+                      <span className="pill pill-neutral num" style={{ height: 18, paddingInline: 6, fontSize: 10.5 }}>
+                        {l2tpTunnels.length}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${tunnelViewMode === "easytier" ? "active" : ""}`}
+                      onClick={() => setTunnelViewMode("easytier")}
+                    >
+                      <span>EasyTier</span>
+                      <span className="pill pill-neutral num" style={{ height: 18, paddingInline: 6, fontSize: 10.5 }}>
+                        {etTunnels.length}
+                      </span>
+                    </button>
+                  </div>
+                  {tunnelViewMode !== overview?.tunnel_mode && (
+                    <button type="button" className="btn" onClick={() => handleSwitchTunnelMode(tunnelViewMode)}>
+                      <ArrowLeftRight size={14} />
+                      <span>{t.activateEngine}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-primary"
                     onClick={() => {
                       setEditTunnelObj(null);
+                      setTunnelModalMode(tunnelViewMode);
                       setTunnelModalOpen(true);
                     }}
                   >
@@ -792,21 +923,28 @@ export function App() {
                 <div className="grid grid-2">
                   {activeTunnelList.map((tun) => (
                     <div key={tun.name} className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14, height: "100%" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-                        <div>
-                          <div style={{ fontSize: 16, fontWeight: 700 }}>{tun.name}</div>
-                          <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                            {tun.interface_name !== tun.name
-                              ? tun.interface_name
-                              : tun.hostname && tun.hostname !== tun.name
-                              ? tun.hostname
-                              : overview?.tunnel_mode === "easytier"
-                              ? `RPC :${tun.rpc_port || 15888}`
-                              : "L2TPv3"}
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                        <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                          <span className={`status-diamond ${tun.running ? "ok" : "down"}`} style={{ marginTop: 7 }} />
+                          <div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              <span style={{ fontSize: 16, fontWeight: 700 }}>{tun.name}</span>
+                              <span className={`pill ${tunnelViewMode === "easytier" ? "pill-accent" : "pill-udp"} mono`} style={{ height: 20, fontSize: 10 }}>
+                                {tunnelViewMode.toUpperCase()}
+                              </span>
+                            </div>
+                            <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                              {tun.interface_name !== tun.name
+                                ? tun.interface_name
+                                : tun.hostname && tun.hostname !== tun.name
+                                ? tun.hostname
+                                : tunnelViewMode === "easytier"
+                                ? `RPC:${tun.rpc_port || 15888}`
+                                : "L2TPv3"}
+                            </div>
                           </div>
                         </div>
                         <span className={`pill ${tun.running ? "pill-positive" : "pill-negative"}`}>
-                          <span className="dot" />
                           {tun.running ? t.running : t.stopped}
                         </span>
                       </div>
@@ -827,7 +965,7 @@ export function App() {
                         <div>
                           <div style={{ color: "var(--ink-muted)" }}>Transport</div>
                           <div className="mono">
-                            {overview?.tunnel_mode === "easytier"
+                            {tunnelViewMode === "easytier"
                               ? `${String(tun.protocol || "tcp").toUpperCase()}:${tun.port}`
                               : tun.encap_type === "udp"
                               ? `UDP:${tun.udp_port}`
@@ -836,7 +974,7 @@ export function App() {
                         </div>
                       </div>
 
-                      {overview?.tunnel_mode === "easytier" && (tun.backup_peers?.length > 0 || tun.external_node) && (
+                      {tunnelViewMode === "easytier" && (tun.backup_peers?.length > 0 || tun.external_node) && (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                           {tun.backup_peers?.length > 0 && (
                             <span className="pill pill-neutral mono">
@@ -878,17 +1016,22 @@ export function App() {
                           className="btn btn-sm"
                           onClick={() => {
                             setEditTunnelObj(tun);
+                            setTunnelModalMode(tunnelViewMode);
                             setTunnelModalOpen(true);
                           }}
                         >
                           <Pencil size={13} />
                           <span>{t.edit}</span>
                         </button>
-                        <button type="button" className="btn btn-sm" onClick={() => handleRestartTunnel(tun.name)}>
+                        <button type="button" className="btn btn-sm" onClick={() => handleRestartTunnel(tun.name, tunnelViewMode)}>
                           <RefreshCw size={13} />
                           <span>{t.restart}</span>
                         </button>
-                        <button type="button" className="btn btn-sm btn-danger" onClick={() => setDeleteTarget(tun.name)}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          onClick={() => setDeleteTarget({ name: tun.name, mode: tunnelViewMode })}
+                        >
                           <Trash2 size={13} />
                           <span>{t.delete}</span>
                         </button>
@@ -1382,7 +1525,7 @@ export function App() {
 
       <TunnelModal
         open={tunnelModalOpen}
-        mode={overview?.tunnel_mode || "l2tpv3"}
+        mode={tunnelModalMode}
         editTunnel={editTunnelObj}
         lang={lang}
         onClose={() => setTunnelModalOpen(false)}
@@ -1399,14 +1542,14 @@ export function App() {
           <div className="glass-card-strong modal-panel" style={{ maxWidth: 440 }}>
             <h2 className="page-title" style={{ fontSize: 18, marginBottom: 8 }}>{t.confirmDeleteTitle}</h2>
             <p style={{ color: "var(--ink-secondary)", margin: "0 0 18px" }}>
-              {t.confirmDeleteBody} <strong className="mono">{deleteTarget}</strong>
+              {t.confirmDeleteBody} <strong className="mono">{deleteTarget.name}</strong>
             </p>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
               <button type="button" className="btn" onClick={() => setDeleteTarget(null)}>
                 {t.cancel}
               </button>
               <button type="button" className="btn btn-danger" onClick={handleConfirmDelete}>
-                {t.delete} {deleteTarget}
+                {t.delete} {deleteTarget.name}
               </button>
             </div>
           </div>
@@ -1432,6 +1575,7 @@ export function App() {
         ))}
       </div>
     </div>
+    </>
   );
 }
 

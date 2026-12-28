@@ -24,6 +24,8 @@ export const TunnelModal: React.FC<Props> = ({
 }) => {
   const t = translations[lang];
   const isEdit = Boolean(editTunnel);
+  const [selectedMode, setSelectedMode] = useState<"l2tpv3" | "easytier">(mode);
+  const activeMode = isEdit ? mode : selectedMode;
 
   const [side, setSide] = useState<"IRAN" | "KHAREJ">("IRAN");
   const [name, setName] = useState("tunnel1");
@@ -58,6 +60,7 @@ export const TunnelModal: React.FC<Props> = ({
     if (!open) return;
     setConflictMsg(null);
     setFreeSubnets([]);
+    setSelectedMode(mode);
 
     if (editTunnel) {
       setName(editTunnel.name || "");
@@ -89,14 +92,14 @@ export const TunnelModal: React.FC<Props> = ({
       return;
     }
 
-    loadDefaults(side);
+    loadDefaults(side, mode);
   }, [open, editTunnel, mode]);
 
-  const loadDefaults = async (targetSide: "IRAN" | "KHAREJ") => {
+  const loadDefaults = async (targetSide: "IRAN" | "KHAREJ", targetMode: "l2tpv3" | "easytier" = activeMode) => {
     try {
-      const d = await apiFetch<Record<string, any>>(`/api/network/defaults?side=${targetSide}&mode=${mode}`);
+      const d = await apiFetch<Record<string, any>>(`/api/network/defaults?side=${targetSide}&mode=${targetMode}`);
       setName(d.suggested_name || "tunnel1");
-      if (mode === "l2tpv3") {
+      if (targetMode === "l2tpv3") {
         setLocalIp(d.local_ip || "");
         setRemoteIp("");
         setInterfaceIp(d.interface_ip || "10.30.30.1/30");
@@ -146,7 +149,7 @@ export const TunnelModal: React.FC<Props> = ({
     e.preventDefault();
     setSubmitting(true);
     try {
-      if (mode === "l2tpv3") {
+      if (activeMode === "l2tpv3") {
         const payload = {
           name: name.trim(),
           side,
@@ -219,7 +222,7 @@ export const TunnelModal: React.FC<Props> = ({
         <div className="page-header" style={{ marginBottom: 16 }}>
           <div>
             <h2 className="page-title" style={{ fontSize: 18 }}>
-              {isEdit ? `${t.edit}: ${editTunnel?.name}` : `${t.newTunnel} (${mode.toUpperCase()})`}
+              {isEdit ? `${t.edit}: ${editTunnel?.name}` : `${t.newTunnel} (${activeMode.toUpperCase()})`}
             </h2>
           </div>
           <button type="button" className="btn btn-icon" onClick={onClose} aria-label="Close">
@@ -229,36 +232,60 @@ export const TunnelModal: React.FC<Props> = ({
 
         <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           {!isEdit && (
-            <div className="grid grid-2">
-              <div className="field">
-                <label className="field-label">Server Role</label>
-                <select
-                  className="select"
-                  value={side}
-                  onChange={(e) => {
-                    const next = e.target.value as "IRAN" | "KHAREJ";
-                    setSide(next);
-                    loadDefaults(next);
+            <>
+              <div className="seg-control" role="group" aria-label={t.engineLabel}>
+                <button
+                  type="button"
+                  className={`seg-btn ${selectedMode === "l2tpv3" ? "active" : ""}`}
+                  onClick={() => {
+                    setSelectedMode("l2tpv3");
+                    loadDefaults(side, "l2tpv3");
                   }}
                 >
-                  <option value="IRAN">IRAN</option>
-                  <option value="KHAREJ">KHAREJ</option>
-                </select>
+                  L2TPv3
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${selectedMode === "easytier" ? "active" : ""}`}
+                  onClick={() => {
+                    setSelectedMode("easytier");
+                    loadDefaults(side, "easytier");
+                  }}
+                >
+                  EasyTier
+                </button>
               </div>
-              <div className="field">
-                <label className="field-label">Tunnel Name</label>
-                <input
-                  className="input mono"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  required
-                  placeholder="tunnel1"
-                />
+              <div className="grid grid-2">
+                <div className="field">
+                  <label className="field-label">Server Role</label>
+                  <select
+                    className="select"
+                    value={side}
+                    onChange={(e) => {
+                      const next = e.target.value as "IRAN" | "KHAREJ";
+                      setSide(next);
+                      loadDefaults(next, selectedMode);
+                    }}
+                  >
+                    <option value="IRAN">IRAN</option>
+                    <option value="KHAREJ">KHAREJ</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label className="field-label">Tunnel Name</label>
+                  <input
+                    className="input mono"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    required
+                    placeholder="tunnel1"
+                  />
+                </div>
               </div>
-            </div>
+            </>
           )}
 
-          {mode === "l2tpv3" ? (
+          {activeMode === "l2tpv3" ? (
             <>
               <div className="grid grid-2">
                 <div className="field">
@@ -438,7 +465,7 @@ export const TunnelModal: React.FC<Props> = ({
                         const base = sub.split("/")[0].split(".");
                         const ip1 = `${base[0]}.${base[1]}.${base[2]}.${Number(base[3]) + 1}`;
                         const ip2 = `${base[0]}.${base[1]}.${base[2]}.${Number(base[3]) + 2}`;
-                        if (mode === "l2tpv3") {
+                        if (activeMode === "l2tpv3") {
                           setInterfaceIp(`${ip1}/30`);
                           setRemoteForwardIp(ip2);
                         } else {
