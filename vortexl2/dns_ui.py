@@ -130,7 +130,7 @@ def prompt_check_interval() -> Optional[int]:
                 return hours
             console.print("[red]Invalid value. Use 1-24.[/]")
             return None
-        except:
+        except ValueError:
             console.print("[red]Invalid number.[/]")
             return None
     elif choice in intervals:
