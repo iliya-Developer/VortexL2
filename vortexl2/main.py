@@ -876,6 +876,65 @@ def handle_live_monitor():
     run_live_monitor(ui.console)
 
 
+def handle_web_panel_menu():
+    """Manage VortexL2 Web Panel service and password."""
+    from vortexl2.web_server import ensure_web_config
+    from vortexl2.ui import get_local_ip
+
+    while True:
+        ui.show_banner()
+        res = subprocess.run(["systemctl", "is-active", "vortexl2-web.service"], capture_output=True, text=True)
+        active = res.returncode == 0 and res.stdout.strip() == "active"
+        status_label = "[green]Running[/]" if active else "[red]Stopped[/]"
+        cfg = ensure_web_config()
+        ip = get_local_ip() or "YOUR_SERVER_IP"
+
+        ui.console.print(f"[bold]Web Panel Service:[/] {status_label}")
+        ui.console.print(f"[bold]URL:[/] [cyan]http://{ip}:8080[/]")
+        ui.console.print(f"[bold]Username:[/] [white]{cfg.get('username', 'admin')}[/]")
+        if cfg.get("initial_password_hint"):
+            ui.console.print(f"[bold]Initial Password:[/] [yellow]{cfg['initial_password_hint']}[/]")
+        ui.console.print()
+        ui.console.print("  [bold cyan][1][/] Enable & Start Web Panel")
+        ui.console.print("  [bold cyan][2][/] Stop & Disable Web Panel")
+        ui.console.print("  [bold cyan][3][/] Set / Reset Admin Password")
+        ui.console.print("  [bold cyan][4][/] View Web Panel Logs")
+        ui.console.print("  [bold cyan][0][/] Back")
+
+        choice = ui.Prompt.ask("\n[bold cyan]Select option[/]", default="0")
+        if choice == "0":
+            break
+        elif choice == "1":
+            repo_root = Path(__file__).resolve().parent.parent
+            svc_src = repo_root / "systemd" / "vortexl2-web.service"
+            if svc_src.exists() and not Path("/etc/systemd/system/vortexl2-web.service").exists():
+                shutil.copy2(svc_src, "/etc/systemd/system/vortexl2-web.service")
+                subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+            subprocess.run(["systemctl", "enable", "--now", "vortexl2-web.service"], capture_output=True)
+            ui.show_success(f"Web Panel started at http://{ip}:8080")
+            ui.wait_for_enter()
+        elif choice == "2":
+            subprocess.run(["systemctl", "disable", "--now", "vortexl2-web.service"], capture_output=True)
+            ui.show_success("Web Panel stopped and disabled.")
+            ui.wait_for_enter()
+        elif choice == "3":
+            new_pw = ui.Prompt.ask("[bold cyan]Enter new admin password (min 4 chars)[/]", password=True)
+            if len(new_pw) < 4:
+                ui.show_error("Password must be at least 4 characters.")
+            else:
+                ensure_web_config(initial_password=new_pw)
+                ui.show_success("Admin password updated.")
+            ui.wait_for_enter()
+        elif choice == "4":
+            logs = subprocess.run(
+                ["journalctl", "-u", "vortexl2-web.service", "-n", "30", "--no-pager"],
+                capture_output=True,
+                text=True,
+            )
+            ui.show_output(logs.stdout or logs.stderr or "No logs available", "Web Panel Logs")
+            ui.wait_for_enter()
+
+
 def cmd_list(as_json: bool = False) -> int:
     """Non-interactive CLI: list configured tunnels in active mode."""
     import json
@@ -1060,6 +1119,8 @@ def main_menu_l2tpv3() -> bool:
                 if handle_switch_tunnel_mode():
                     return True
             elif choice == "11":
+                handle_web_panel_menu()
+            elif choice == "12":
                 handle_logs(manager)
             else:
                 ui.show_warning("Invalid option")
@@ -1109,6 +1170,8 @@ def main_menu_easytier() -> bool:
                 if handle_switch_tunnel_mode():
                     return True
             elif choice == "13":
+                handle_web_panel_menu()
+            elif choice == "14":
                 handle_logs(ConfigManager())
             else:
                 ui.show_warning("Invalid option")
@@ -1135,9 +1198,11 @@ Commands:
   status [--json]     Show full tunnel, forward, and service status
   restart [target]    Restart a tunnel by name, 'all', or 'forwards'
   monitor             Open real-time traffic & ping monitor
+  web                 Start the Liquid Glass Web Control Panel
 
 Examples:
   sudo vortexl2
+  sudo vortexl2 web --port 8080
   sudo vortexl2 status --json
   sudo vortexl2 list --json
   sudo vortexl2 restart tunnel1
@@ -1148,7 +1213,7 @@ Examples:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["apply", "list", "status", "restart", "monitor"],
+        choices=["apply", "list", "status", "restart", "monitor", "web"],
         help="Command to run",
     )
     parser.add_argument(
@@ -1161,6 +1226,22 @@ Examples:
         "--json",
         action="store_true",
         help="Output JSON (for list and status commands)",
+    )
+    parser.add_argument(
+        "--host",
+        default="0.0.0.0",
+        help="Bind host for web panel (default: 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        help="Bind port for web panel (default: 8080)",
+    )
+    parser.add_argument(
+        "--password",
+        default=None,
+        help="Set initial/reset admin password for web panel",
     )
     parser.add_argument(
         "--version", "-v",
@@ -1183,6 +1264,10 @@ Examples:
     elif args.command == "monitor":
         check_root()
         handle_live_monitor()
+    elif args.command == "web":
+        check_root()
+        from vortexl2.web_server import run_web_server
+        run_web_server(host=args.host, port=args.port, password=args.password)
     else:
         main_menu()
 

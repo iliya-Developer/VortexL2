@@ -71,6 +71,7 @@ fi
 systemctl stop vortexl2-tunnel.service 2>/dev/null || true
 systemctl stop vortexl2-forward-daemon.service 2>/dev/null || true
 systemctl stop vortexl2-watchdog.service 2>/dev/null || true
+systemctl stop vortexl2-web.service 2>/dev/null || true
 systemctl stop haproxy.service 2>/dev/null || true
 
 for svc in "$SYSTEMD_DIR"/vortexl2-socat-*.service; do
@@ -111,6 +112,7 @@ echo -e "${YELLOW}[4/7] Disabling VortexL2 services...${NC}"
 systemctl disable vortexl2-tunnel.service 2>/dev/null || true
 systemctl disable vortexl2-forward-daemon.service 2>/dev/null || true
 systemctl disable vortexl2-watchdog.service 2>/dev/null || true
+systemctl disable vortexl2-web.service 2>/dev/null || true
 if [ -f /etc/haproxy/haproxy.cfg.bak ]; then
     mv /etc/haproxy/haproxy.cfg.bak /etc/haproxy/haproxy.cfg
 fi
@@ -121,6 +123,7 @@ echo -e "${YELLOW}[5/7] Removing systemd service files...${NC}"
 rm -f "$SYSTEMD_DIR/vortexl2-tunnel.service"
 rm -f "$SYSTEMD_DIR/vortexl2-forward-daemon.service"
 rm -f "$SYSTEMD_DIR/vortexl2-watchdog.service"
+rm -f "$SYSTEMD_DIR/vortexl2-web.service"
 rm -f "$SYSTEMD_DIR/vortexl2-forward@.service"
 rm -f "$SYSTEMD_DIR"/vortexl2-socat-*.service
 rm -f /etc/modules-load.d/vortexl2.conf

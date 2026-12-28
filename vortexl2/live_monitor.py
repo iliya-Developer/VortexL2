@@ -80,11 +80,17 @@ def collect_live_snapshot(
             prev = prev_samples.get(cfg.name)
             if prev:
                 dt = now - prev[2]
-                rx_rate = format_rate_mbps(max(0, rx - prev[0]), dt)
-                tx_rate = format_rate_mbps(max(0, tx - prev[1]), dt)
+                rx_delta = max(0, rx - prev[0])
+                tx_delta = max(0, tx - prev[1])
+                rx_rate = format_rate_mbps(rx_delta, dt)
+                tx_rate = format_rate_mbps(tx_delta, dt)
+                rx_mbps = round((rx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
+                tx_mbps = round((tx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
             else:
                 rx_rate = "0.00 Mbps"
                 tx_rate = "0.00 Mbps"
+                rx_mbps = 0.0
+                tx_mbps = 0.0
             new_samples[cfg.name] = (rx, tx, now)
 
             latency_ms: Optional[float] = None
@@ -105,6 +111,8 @@ def collect_live_snapshot(
                 "latency_ms": latency_ms,
                 "rx_rate": rx_rate,
                 "tx_rate": tx_rate,
+                "rx_mbps": rx_mbps,
+                "tx_mbps": tx_mbps,
                 "rx_bytes": rx,
                 "tx_bytes": tx,
             })
@@ -118,11 +126,17 @@ def collect_live_snapshot(
             prev = prev_samples.get(cfg.name)
             if prev:
                 dt = now - prev[2]
-                rx_rate = format_rate_mbps(max(0, rx - prev[0]), dt)
-                tx_rate = format_rate_mbps(max(0, tx - prev[1]), dt)
+                rx_delta = max(0, rx - prev[0])
+                tx_delta = max(0, tx - prev[1])
+                rx_rate = format_rate_mbps(rx_delta, dt)
+                tx_rate = format_rate_mbps(tx_delta, dt)
+                rx_mbps = round((rx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
+                tx_mbps = round((tx_delta * 8.0) / (dt * 1_000_000.0), 3) if dt > 0 else 0.0
             else:
                 rx_rate = "0.00 Mbps"
                 tx_rate = "0.00 Mbps"
+                rx_mbps = 0.0
+                tx_mbps = 0.0
             new_samples[cfg.name] = (rx, tx, now)
 
             latency_ms = None
@@ -143,6 +157,8 @@ def collect_live_snapshot(
                 "latency_ms": latency_ms,
                 "rx_rate": rx_rate,
                 "tx_rate": tx_rate,
+                "rx_mbps": rx_mbps,
+                "tx_mbps": tx_mbps,
                 "rx_bytes": rx,
                 "tx_bytes": tx,
             })

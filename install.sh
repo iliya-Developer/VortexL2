@@ -253,12 +253,12 @@ fi
 # PYTHON DEPENDENCIES
 # ============================================
 echo -e "${YELLOW}[5/6] Installing Python dependencies...${NC}"
-apt-get install -y -qq python3-rich python3-yaml 2>/dev/null || {
-    echo -e "${YELLOW}Apt packages not available, trying pip...${NC}"
-    pip3 install --quiet --break-system-packages rich pyyaml 2>/dev/null || \
-    pip3 install --quiet rich pyyaml 2>/dev/null || {
-        echo -e "${RED}Failed to install Python dependencies${NC}"
-        echo -e "${YELLOW}Try manually: apt install python3-rich python3-yaml${NC}"
+apt-get install -y -qq python3-rich python3-yaml 2>/dev/null || true
+pip3 install --quiet --break-system-packages -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || \
+pip3 install --quiet -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || {
+    echo -e "${YELLOW}Warning: Some pip packages could not be installed automatically; checking core imports...${NC}"
+    python3 -c "import rich, yaml" 2>/dev/null || {
+        echo -e "${RED}Failed to install core Python dependencies (rich, pyyaml)${NC}"
         exit 1
     }
 }
@@ -322,6 +322,7 @@ fi
 
 cp "$INSTALL_DIR/systemd/vortexl2-forward-daemon.service" "$SYSTEMD_DIR/"
 cp "$INSTALL_DIR/systemd/vortexl2-watchdog.service" "$SYSTEMD_DIR/"
+cp "$INSTALL_DIR/systemd/vortexl2-web.service" "$SYSTEMD_DIR/"
 
 systemctl daemon-reload
 

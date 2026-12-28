@@ -1,0 +1,19 @@
+[Unit]
+Description=VortexL2 Web Control Panel
+After=network.target
+Wants=network.target
+Documentation=https://github.com/iliya-Developer/VortexL2
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/vortexl2
+Environment=PYTHONPATH=/opt/vortexl2
+ExecStart=/usr/bin/python3 -m vortexl2.main web --host 0.0.0.0 --port 8080
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vortexl2-web
+
+[Install]
+WantedBy=multi-user.target

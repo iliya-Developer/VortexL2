@@ -176,7 +176,8 @@ def show_main_menu() -> str:
         ("8", "Health & Watchdog"),
         ("9", "DNS Manager"),
         ("10", "Switch Mode (L2TPv3 ↔ EasyTier)"),
-        ("11", "View Logs"),
+        ("11", "Web Panel (Start / Stop / Password)"),
+        ("12", "View Logs"),
         ("0", "Exit"),
     ]
 
