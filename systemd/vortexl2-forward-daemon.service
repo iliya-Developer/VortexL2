@@ -1,9 +1,9 @@
 [Unit]
-Description=VortexL2 Port Forward Daemon (HAProxy)
+Description=VortexL2 Port Forward Daemon (HAProxy / Socat)
 After=network.target vortexl2-tunnel.service haproxy.service
 Requires=network.target
 Wants=haproxy.service
-Documentation=file:///usr/share/doc/vortexl2/README.md
+Documentation=https://github.com/iliya-Developer/VortexL2
 
 [Service]
 Type=simple
@@ -16,10 +16,6 @@ RestartSec=5
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=vortexl2-forward
-
-# Security
-NoNewPrivileges=true
-PrivateTmp=true
 
 # Resource limits
 LimitNOFILE=65536

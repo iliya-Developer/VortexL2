@@ -45,7 +45,7 @@ sudo systemctl status haproxy
 ss -tlnp | grep haproxy
 
 # View HAProxy statistics
-echo "show stat" | socat stdio /var/run/haproxy.sock
+echo "show stat" | socat stdio /run/haproxy/admin.sock
 
 # Manually reload HAProxy
 sudo systemctl reload haproxy
