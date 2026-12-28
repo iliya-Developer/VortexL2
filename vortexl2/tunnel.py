@@ -4,11 +4,15 @@ VortexL2 L2TPv3 Tunnel Management
 Handles L2TPv3 tunnel and session creation/deletion using iproute2.
 """
 
-from asyncio.log import logger
-import subprocess
+import logging
 import re
-from typing import Optional, Dict, Tuple, List
+import shlex
+import subprocess
+import time
 from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -20,405 +24,373 @@ class CommandResult:
     returncode: int
 
 
-def run_command(cmd: str, check: bool = False) -> CommandResult:
-    """Execute a shell command and return result."""
+def run_command(cmd, check: bool = False) -> CommandResult:
+    """Execute a command (list preferred, or string) and return result."""
     try:
+        use_shell = isinstance(cmd, str)
         result = subprocess.run(
             cmd,
-            shell=True,
+            shell=use_shell,
             capture_output=True,
             text=True,
-            timeout=30
+            timeout=30,
         )
         return CommandResult(
             success=(result.returncode == 0),
             stdout=result.stdout.strip(),
             stderr=result.stderr.strip(),
-            returncode=result.returncode
+            returncode=result.returncode,
         )
     except subprocess.TimeoutExpired:
         return CommandResult(
             success=False,
             stdout="",
             stderr="Command timed out",
-            returncode=-1
+            returncode=-1,
         )
     except Exception as e:
         return CommandResult(
             success=False,
             stdout="",
             stderr=str(e),
-            returncode=-1
+            returncode=-1,
         )
 
 
 class TunnelManager:
     """Manages L2TPv3 tunnel and session operations for a specific tunnel config."""
-    
+
     def __init__(self, config):
-        """
-        Initialize with a TunnelConfig instance.
-        
-        Args:
-            config: TunnelConfig instance for the tunnel to manage
-        """
         self.config = config
-    
+
     @property
     def interface_name(self) -> str:
         """Get the interface name for this tunnel."""
         return self.config.interface_name
-    
+
     def install_prerequisites(self) -> Tuple[bool, str]:
         """Install required packages and load kernel modules."""
         steps = []
-        
-        # Get kernel version
-        result = run_command("uname -r")
+
+        result = run_command(["uname", "-r"])
         if not result.success:
             return False, "Failed to get kernel version"
         kernel_version = result.stdout.strip()
-        
-        # Install linux-modules-extra
+
         steps.append(f"Installing linux-modules-extra-{kernel_version}...")
-        result = run_command(f"apt-get install -y linux-modules-extra-{kernel_version}")
+        result = run_command(["apt-get", "install", "-y", f"linux-modules-extra-{kernel_version}"])
         if not result.success:
-            # Try without specific version as fallback
-            result = run_command("apt-get install -y linux-modules-extra-$(uname -r)")
-            if not result.success:
-                steps.append(f"Warning: Could not install modules package: {result.stderr}")
+            steps.append(f"Warning: Could not install modules package: {result.stderr}")
         else:
             steps.append("Package installed successfully")
-        
-        # Install iproute2 with l2tp support
-        result = run_command("apt-get install -y iproute2")
+
+        result = run_command(["apt-get", "install", "-y", "iproute2"])
         if not result.success:
             steps.append(f"Warning: Could not install iproute2: {result.stderr}")
-        
-        # Load kernel modules
+
         modules = ["l2tp_core", "l2tp_netlink", "l2tp_eth"]
         for module in modules:
             steps.append(f"Loading module {module}...")
-            result = run_command(f"modprobe {module}")
+            result = run_command(["modprobe", module])
             if not result.success:
                 return False, f"Failed to load module {module}: {result.stderr}"
             steps.append(f"Module {module} loaded")
-        
-        # Verify modules are loaded
-        result = run_command("lsmod | grep l2tp")
+
+        result = run_command(["lsmod"])
         if "l2tp" not in result.stdout:
             return False, "L2TP modules not found in lsmod"
-        
+
         steps.append("All prerequisites installed successfully!")
         return True, "\n".join(steps)
-    
+
     def check_tunnel_exists(self, tunnel_id: int = None) -> bool:
         """Check if L2TP tunnel exists."""
         if tunnel_id is None:
             tunnel_id = self.config.tunnel_id
-        
-        result = run_command("ip l2tp show tunnel")
+
+        result = run_command(["ip", "l2tp", "show", "tunnel"])
         if not result.success:
             return False
-        
-        # Parse output for tunnel_id
-        pattern = rf"Tunnel\s+{tunnel_id},"
+
+        pattern = rf"\bTunnel\s+{int(tunnel_id)}\b"
         return bool(re.search(pattern, result.stdout))
-    
+
     def check_session_exists(self, tunnel_id: int = None, session_id: int = None) -> bool:
         """Check if L2TP session exists."""
         if tunnel_id is None:
             tunnel_id = self.config.tunnel_id
         if session_id is None:
             session_id = self.config.session_id
-        
-        result = run_command("ip l2tp show session")
+
+        result = run_command(["ip", "l2tp", "show", "session"])
         if not result.success:
             return False
-        
-        # Parse output for session_id in tunnel
-        pattern = rf"Session\s+{session_id}\s+in\s+tunnel\s+{tunnel_id}"
+
+        pattern = rf"\bSession\s+{int(session_id)}\s+in\s+tunnel\s+{int(tunnel_id)}\b"
         return bool(re.search(pattern, result.stdout))
-    
+
     def create_tunnel(self) -> Tuple[bool, str]:
         """Create L2TP tunnel based on configuration."""
         if not self.config.local_ip or not self.config.remote_ip:
             return False, "IPs not configured. Please configure tunnel first."
-        
+
         ids = self.config.get_tunnel_ids()
-        
+
         if self.check_tunnel_exists():
             return False, f"Tunnel {ids['tunnel_id']} already exists. Delete it first or use recreate."
-        
-        # Build command based on encapsulation type
-        cmd_parts = [
-            "ip l2tp add tunnel",
-            f"tunnel_id {ids['tunnel_id']}",
-            f"peer_tunnel_id {ids['peer_tunnel_id']}",
+
+        cmd = [
+            "ip", "l2tp", "add", "tunnel",
+            "tunnel_id", str(ids["tunnel_id"]),
+            "peer_tunnel_id", str(ids["peer_tunnel_id"]),
         ]
-        
-        # Add encapsulation-specific parameters
+
         if self.config.encap_type == "udp":
-            cmd_parts.extend([
-                "encap udp",
-                f"local {self.config.local_ip}",
-                f"remote {self.config.remote_ip}",
-                f"udp_sport {self.config.udp_port}",
-                f"udp_dport {self.config.udp_port}",
+            cmd.extend([
+                "encap", "udp",
+                "local", str(self.config.local_ip),
+                "remote", str(self.config.remote_ip),
+                "udp_sport", str(self.config.udp_port),
+                "udp_dport", str(self.config.udp_port),
             ])
-        else:  # ip (default)
-            cmd_parts.extend([
-                "encap ip",
-                f"local {self.config.local_ip}",
-                f"remote {self.config.remote_ip}",
+        else:
+            cmd.extend([
+                "encap", "ip",
+                "local", str(self.config.local_ip),
+                "remote", str(self.config.remote_ip),
             ])
-        
-        cmd = " ".join(cmd_parts)
-        
+
         result = run_command(cmd)
         if not result.success:
             return False, f"Failed to create tunnel: {result.stderr}"
-        
+
         return True, f"Tunnel {ids['tunnel_id']} created successfully ({self.config.encap_type.upper()} mode)"
-    
+
     def create_session(self) -> Tuple[bool, str]:
         """Create L2TP session in existing tunnel."""
         ids = self.config.get_tunnel_ids()
-        
+
         if not self.check_tunnel_exists():
             return False, "Tunnel does not exist. Create tunnel first."
-        
+
         if self.check_session_exists():
             return False, f"Session {ids['session_id']} already exists"
-        
-        cmd = (
-            f"ip l2tp add session "
-            f"tunnel_id {ids['tunnel_id']} "
-            f"session_id {ids['session_id']} "
-            f"peer_session_id {ids['peer_session_id']}"
-        )
-        
+
+        cmd = [
+            "ip", "l2tp", "add", "session",
+            "tunnel_id", str(ids["tunnel_id"]),
+            "session_id", str(ids["session_id"]),
+            "peer_session_id", str(ids["peer_session_id"]),
+        ]
+
         result = run_command(cmd)
         if not result.success:
             return False, f"Failed to create session: {result.stderr}"
-        
+
         return True, f"Session {ids['session_id']} created successfully"
-    
+
     def bring_up_interface(self) -> Tuple[bool, str]:
         """Bring up the tunnel interface."""
-        # Wait a moment for interface to appear
-        import time
         time.sleep(0.5)
-        
-        result = run_command(f"ip link set {self.interface_name} up")
+
+        result = run_command(["ip", "link", "set", self.interface_name, "up"])
         if not result.success:
             return False, f"Failed to bring up interface: {result.stderr}"
-        
+
         return True, f"Interface {self.interface_name} is up"
-    
+
     def assign_ip(self) -> Tuple[bool, str]:
         """Assign IP address to tunnel interface with optimized MTU."""
         ip_cidr = self.config.interface_ip
-        
-        # Check if IP already assigned
-        result = run_command(f"ip addr show {self.interface_name}")
-        if ip_cidr.split('/')[0] in result.stdout:
-            # Still set MTU even if IP exists
-            pass
-        else:
-            result = run_command(f"ip addr add {ip_cidr} dev {self.interface_name}")
-            if not result.success:
-                # Check if it's because address exists
-                if "RTNETLINK answers: File exists" in result.stderr:
-                    pass  # Continue to MTU setting
-                else:
-                    return False, f"Failed to assign IP: {result.stderr}"
-        
-        # Set optimized MTU for better performance
-        # UDP: 1280 (leave room for L2TP/UDP headers)
-        # IP: 1500 (standard Ethernet MTU, L2TP encapsulation has low overhead)
+        ip_only = ip_cidr.split("/")[0]
+
+        result = run_command(["ip", "addr", "show", self.interface_name])
+        has_ip = bool(re.search(rf"\binet\s+{re.escape(ip_only)}/", result.stdout))
+        if not has_ip:
+            result = run_command(["ip", "addr", "add", ip_cidr, "dev", self.interface_name])
+            if not result.success and "RTNETLINK answers: File exists" not in result.stderr:
+                return False, f"Failed to assign IP: {result.stderr}"
+
         mtu = 1280 if self.config.encap_type == "udp" else 1500
-        result = run_command(f"ip link set dev {self.interface_name} mtu {mtu}")
+        result = run_command(["ip", "link", "set", "dev", self.interface_name, "mtu", str(mtu)])
         if not result.success:
             return False, f"Failed to set MTU: {result.stderr}"
-        
-        # Enable TCP window scaling for better throughput
-        result = run_command(f"sysctl -w net.ipv4.tcp_window_scaling=1")
+
+        result = run_command(["sysctl", "-w", "net.ipv4.tcp_window_scaling=1"])
         if not result.success:
             logger.warning(f"Could not enable TCP window scaling: {result.stderr}")
-        
+
         return True, f"IP {ip_cidr} assigned to {self.interface_name} (MTU: {mtu})"
-    
+
     def configure_routing(self) -> Tuple[bool, str]:
-        """Configure routing for the tunnel interface."""
+        """Configure routing and rp_filter for the tunnel interface."""
         steps = []
-        
-        # Disable reverse path filtering on tunnel interface
-        # This allows traffic that didn't originate from this host
-        result = run_command(f"sysctl -w net.ipv4.conf.{self.interface_name}.rp_filter=0")
-        if result.success:
-            steps.append(f"Disabled rp_filter on {self.interface_name}")
-        else:
-            steps.append(f"Warning: Could not disable rp_filter: {result.stderr}")
-        
-        # Enable loose reverse path filtering on tunnel interface
-        # More permissive than strict mode
-        result = run_command(f"sysctl -w net.ipv4.conf.{self.interface_name}.rp_filter=2")
-        if result.success:
-            steps.append(f"Set rp_filter to loose mode on {self.interface_name}")
-        
-        # Enable ARP on the interface
-        result = run_command(f"ip link set {self.interface_name} arp on")
+
+        # In Linux, effective rp_filter is max(all.rp_filter, iface.rp_filter)
+        for key in (
+            "net.ipv4.conf.all.rp_filter=0",
+            "net.ipv4.conf.default.rp_filter=0",
+            f"net.ipv4.conf.{self.interface_name}.rp_filter=0",
+        ):
+            result = run_command(["sysctl", "-w", key])
+            if result.success:
+                steps.append(f"Set {key}")
+            else:
+                steps.append(f"Warning: Could not set {key}: {result.stderr}")
+
+        result = run_command(["ip", "link", "set", self.interface_name, "arp", "on"])
         if result.success:
             steps.append(f"Enabled ARP on {self.interface_name}")
-        
-        # Ensure the interface is in UP and RUNNING state
-        result = run_command(f"ip link set {self.interface_name} up")
+
+        result = run_command(["ip", "link", "set", self.interface_name, "up"])
         if result.success:
             steps.append(f"Interface {self.interface_name} is UP")
-        
-        # Configure IP forwarding to allow traffic through tunnel
-        result = run_command("sysctl -w net.ipv4.ip_forward=1")
+
+        result = run_command(["sysctl", "-w", "net.ipv4.ip_forward=1"])
         if result.success:
             steps.append("IP forwarding enabled")
-        
+
         return True, "\n".join(steps)
-    
+
+    def _udp_firewall_rules(self) -> List[List[str]]:
+        port = str(self.config.udp_port)
+        return [
+            ["INPUT", "-p", "udp", "--dport", port, "-j", "ACCEPT"],
+            ["OUTPUT", "-p", "udp", "--sport", port, "-j", "ACCEPT"],
+        ]
+
     def configure_firewall(self) -> Tuple[bool, str]:
-        """Configure firewall rules for UDP encapsulation."""
+        """Configure idempotent firewall rules for UDP encapsulation."""
         if self.config.encap_type != "udp":
             return True, "Firewall rules not needed for IP encapsulation"
-        
+
+        if not run_command(["which", "iptables"]).success:
+            return True, "iptables not installed; skipping firewall rules"
+
         port = self.config.udp_port
-        
-        # Add iptables rules
-        commands = [
-            f"iptables -I INPUT -p udp --dport {port} -j ACCEPT",
-            f"iptables -I OUTPUT -p udp --sport {port} -j ACCEPT",
-        ]
-        
-        for cmd in commands:
-            result = run_command(cmd)
-            # Ignore if rule already exists
-            if not result.success and "already exists" not in result.stderr.lower():
-                return False, f"Failed to add firewall rule: {result.stderr}"
-        
+        for rule in self._udp_firewall_rules():
+            check_res = run_command(["iptables", "-C", *rule])
+            if check_res.success:
+                continue
+            add_res = run_command(["iptables", "-I", *rule])
+            if not add_res.success:
+                return False, f"Failed to add firewall rule: {add_res.stderr}"
+
         return True, f"Firewall configured for UDP port {port}"
+
+    def cleanup_firewall(self) -> None:
+        """Remove UDP encapsulation firewall rules if present."""
+        if self.config.encap_type != "udp":
+            return
+        if not run_command(["which", "iptables"]).success:
+            return
+        for rule in self._udp_firewall_rules():
+            while run_command(["iptables", "-C", *rule]).success:
+                if not run_command(["iptables", "-D", *rule]).success:
+                    break
+
     def delete_session(self) -> Tuple[bool, str]:
         """Delete L2TP session."""
         ids = self.config.get_tunnel_ids()
-        
+
         if not self.check_session_exists():
             return True, "Session does not exist (already deleted)"
-        
-        cmd = f"ip l2tp del session tunnel_id {ids['tunnel_id']} session_id {ids['session_id']}"
+
+        cmd = [
+            "ip", "l2tp", "del", "session",
+            "tunnel_id", str(ids["tunnel_id"]),
+            "session_id", str(ids["session_id"]),
+        ]
         result = run_command(cmd)
         if not result.success:
             return False, f"Failed to delete session: {result.stderr}"
-        
+
         return True, f"Session {ids['session_id']} deleted"
-    
+
     def delete_tunnel(self) -> Tuple[bool, str]:
         """Delete L2TP tunnel (must delete session first)."""
         ids = self.config.get_tunnel_ids()
-        
-        # First delete session if exists
+
         if self.check_session_exists():
             success, msg = self.delete_session()
             if not success:
                 return False, f"Failed to delete session first: {msg}"
-        
+
         if not self.check_tunnel_exists():
             return True, "Tunnel does not exist (already deleted)"
-        
-        cmd = f"ip l2tp del tunnel tunnel_id {ids['tunnel_id']}"
+
+        cmd = ["ip", "l2tp", "del", "tunnel", "tunnel_id", str(ids["tunnel_id"])]
         result = run_command(cmd)
         if not result.success:
             return False, f"Failed to delete tunnel: {result.stderr}"
-        
+
         return True, f"Tunnel {ids['tunnel_id']} deleted"
-    
+
     def full_setup(self) -> Tuple[bool, str]:
         """Perform full tunnel setup: create tunnel, session, bring up interface, assign IP."""
         steps = []
         tunnel_name = self.config.name
-        
+
         steps.append(f"=== Setting up tunnel: {tunnel_name} ===")
-        
-        # Create tunnel
-        success, msg = self.create_tunnel()
-        steps.append(f"Create tunnel: {msg}")
-        if not success and "already exists" not in msg:
-            return False, "\n".join(steps)
-        
-        # Create session
-        success, msg = self.create_session()
-        steps.append(f"Create session: {msg}")
-        if not success and "already exists" not in msg:
-            return False, "\n".join(steps)
-        
-        # Bring up interface
+
+        if self.check_tunnel_exists():
+            steps.append(f"Create tunnel: Tunnel {self.config.tunnel_id} already exists (reusing)")
+        else:
+            success, msg = self.create_tunnel()
+            steps.append(f"Create tunnel: {msg}")
+            if not success:
+                return False, "\n".join(steps)
+
+        if self.check_session_exists():
+            steps.append(f"Create session: Session {self.config.session_id} already exists (reusing)")
+        else:
+            success, msg = self.create_session()
+            steps.append(f"Create session: {msg}")
+            if not success:
+                return False, "\n".join(steps)
+
         success, msg = self.bring_up_interface()
         steps.append(f"Bring up interface: {msg}")
         if not success:
             return False, "\n".join(steps)
-        
-        # Assign IP
+
         success, msg = self.assign_ip()
         steps.append(f"Assign IP: {msg}")
         if not success:
             return False, "\n".join(steps)
-        
-        # Configure routing for tunnel interface
+
         success, msg = self.configure_routing()
         steps.append(f"Configure routing: {msg}")
         if not success:
-            steps.append(f"Warning: Routing configuration had issues")
-        
-        # Configure firewall if needed (UDP mode)
+            steps.append("Warning: Routing configuration had issues")
+
         if self.config.encap_type == "udp":
             success, msg = self.configure_firewall()
             steps.append(f"Configure firewall: {msg}")
             if not success:
                 return False, "\n".join(steps)
-        
-        # Apply DPI evasion techniques
-        try:
-            from .dpi_evasion import setup_dpi_evasion
-            success, msg = setup_dpi_evasion(self.interface_name, self.config.encap_type)
-            steps.append(f"Apply DPI evasion: {msg}")
-        except Exception as e:
-            steps.append(f"DPI evasion (optional): Skipped - {e}")
-        
-        # Setup connection pooling to reduce signatures
-        try:
-            from .connection_pool import setup_connection_pooling
-            success, msg = setup_connection_pooling(tunnel_name, pool_size=8)
-            steps.append(f"Connection pooling: {msg}")
-        except Exception as e:
-            steps.append(f"Connection pooling (optional): Skipped - {e}")
-        
+
         steps.append(f"\n✓ Tunnel '{tunnel_name}' setup complete!")
         return True, "\n".join(steps)
-    
+
     def full_teardown(self) -> Tuple[bool, str]:
-        """Perform full tunnel teardown: delete session and tunnel."""
+        """Perform full tunnel teardown: delete session, tunnel, and firewall rules."""
         steps = []
         tunnel_name = self.config.name
-        
+
         steps.append(f"=== Tearing down tunnel: {tunnel_name} ===")
-        
-        # Delete session
+
         success, msg = self.delete_session()
         steps.append(f"Delete session: {msg}")
-        
-        # Delete tunnel
+
         success, msg = self.delete_tunnel()
         steps.append(f"Delete tunnel: {msg}")
-        
+
+        self.cleanup_firewall()
+
         steps.append(f"\n✓ Tunnel '{tunnel_name}' teardown complete!")
         return True, "\n".join(steps)
-    
+
     def get_status(self) -> Dict[str, any]:
         """Get comprehensive tunnel status."""
         status = {
@@ -435,25 +407,21 @@ class TunnelManager:
             "session_info": "",
             "interface_info": "",
         }
-        
-        # Check tunnel
-        result = run_command("ip l2tp show tunnel")
+
+        result = run_command(["ip", "l2tp", "show", "tunnel"])
         status["tunnel_info"] = result.stdout if result.success else result.stderr
         status["tunnel_exists"] = self.check_tunnel_exists()
-        
-        # Check session
-        result = run_command("ip l2tp show session")
+
+        result = run_command(["ip", "l2tp", "show", "session"])
         status["session_info"] = result.stdout if result.success else result.stderr
         status["session_exists"] = self.check_session_exists()
-        
-        # Check interface
-        result = run_command(f"ip addr show {self.interface_name} 2>/dev/null")
+
+        result = run_command(["ip", "addr", "show", self.interface_name])
         if result.success and result.stdout:
             status["interface_info"] = result.stdout
             status["interface_up"] = "UP" in result.stdout
-            # Extract IP
-            ip_match = re.search(r'inet\s+(\d+\.\d+\.\d+\.\d+/\d+)', result.stdout)
+            ip_match = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+/\d+)", result.stdout)
             if ip_match:
                 status["interface_ip"] = ip_match.group(1)
-        
+
         return status
