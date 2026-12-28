@@ -5,33 +5,31 @@ interface Props {
   tunnels: TunnelTelemetry[];
   hostname: string;
   publicIp: string | null;
-  tunnelMode: string;
   thisServerLabel: string;
   noTunnelsLabel: string;
-  onSelectTunnel?: (name: string) => void;
+  onSelectTunnel?: (name: string, type: "l2tpv3" | "easytier") => void;
 }
 
 export const LiveTopologyMap: React.FC<Props> = ({
   tunnels,
   hostname,
   publicIp,
-  tunnelMode,
   thisServerLabel,
   noTunnelsLabel,
   onSelectTunnel,
 }) => {
   const W = 760;
-  const H = 250;
+  const H = Math.max(210, tunnels.length > 3 ? 60 * tunnels.length : 216);
   const hubX = 150;
-  const hubY = H / 2;
+  const hubY = H / 2 - 6;
 
   const count = tunnels.length;
   const peerPositions = tunnels.map((tun, idx) => {
     const y =
       count === 1
         ? H / 2
-        : 46 + (idx / Math.max(1, count - 1)) * (H - 92);
-    const x = count <= 2 ? 560 : idx % 2 === 0 ? 540 : 610;
+        : 36 + (idx / Math.max(1, count - 1)) * (H - 72);
+    const x = count <= 2 ? 560 : idx % 2 === 0 ? 535 : 605;
     return { tun, x, y };
   });
 
@@ -86,14 +84,17 @@ export const LiveTopologyMap: React.FC<Props> = ({
           const dotColor = tun.reachable ? "#34d399" : tun.running ? "#fbbf24" : "#fb7185";
           const midX = 0.25 * startX + 0.5 * ctrlX + 0.25 * (x - 20);
           const midY = 0.25 * startY + 0.5 * ctrlY + 0.25 * y;
+          const typeTag = tun.type === "easytier" ? "ET" : "L2TP";
 
           return (
             <g
               key={tun.name}
+              className="topo-node-group"
               style={{ cursor: onSelectTunnel ? "pointer" : "default" }}
-              onClick={() => onSelectTunnel?.(tun.name)}
+              onClick={() => onSelectTunnel?.(tun.name, tun.type || "l2tpv3")}
             >
               <path
+                className="topo-link"
                 d={pathD}
                 fill="none"
                 stroke={strokeUrl}
@@ -110,9 +111,9 @@ export const LiveTopologyMap: React.FC<Props> = ({
               {/* Midpoint telemetry pill */}
               <g transform={`translate(${midX}, ${midY})`}>
                 <rect
-                  x="-62"
+                  x="-64"
                   y="-12"
-                  width="124"
+                  width="128"
                   height="24"
                   rx="12"
                   fill="rgba(13, 11, 24, 0.92)"
@@ -136,6 +137,7 @@ export const LiveTopologyMap: React.FC<Props> = ({
 
               {/* Peer node */}
               <circle
+                className="topo-peer-ring"
                 cx={x}
                 cy={y}
                 r="18"
@@ -164,7 +166,7 @@ export const LiveTopologyMap: React.FC<Props> = ({
                 fontSize="10.5"
                 fontFamily="JetBrains Mono, monospace"
               >
-                {tun.remote_ip}
+                {typeTag} · {tun.remote_ip}
               </text>
             </g>
           );
@@ -217,7 +219,7 @@ export const LiveTopologyMap: React.FC<Props> = ({
             fontSize="10.5"
             fontFamily="JetBrains Mono, monospace"
           >
-            {publicIp || hostname} · {tunnelMode.toUpperCase()}
+            {publicIp || hostname} · L2TPv3 + ET
           </text>
         </g>
       </svg>

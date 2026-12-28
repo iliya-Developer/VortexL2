@@ -36,7 +36,7 @@ export const ThroughputChart: React.FC<Props> = ({ points }) => {
   const plotH = H - padT - padB;
 
   const rawMax = points.reduce((m, p) => Math.max(m, p.rxMbps, p.txMbps), 0);
-  const yMax = rawMax <= 1 ? 1 : rawMax <= 4 ? 4 : Math.ceil(rawMax * 1.25);
+  const yMax = rawMax <= 1 ? 1 : rawMax <= 4 ? 4 : Math.ceil((rawMax * 1.25) / 4) * 4;
   const ticks = [0, yMax * 0.25, yMax * 0.5, yMax * 0.75, yMax];
 
   const toY = (val: number) => padT + plotH - (Math.min(val, yMax) / yMax) * plotH;

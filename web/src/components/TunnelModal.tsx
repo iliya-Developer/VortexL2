@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, Eye, EyeOff, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, Eye, EyeOff, SlidersHorizontal, X } from "lucide-react";
 import { apiFetch } from "../api";
 import { Lang, translations } from "../i18n";
 
@@ -50,11 +50,21 @@ export const TunnelModal: React.FC<Props> = ({
   const [etMtu, setEtMtu] = useState("");
   const [etBackupPeers, setEtBackupPeers] = useState("");
   const [etExternalNode, setEtExternalNode] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(true);
 
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
   const [freeSubnets, setFreeSubnets] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -88,10 +98,12 @@ export const TunnelModal: React.FC<Props> = ({
         setEtMtu(editTunnel.mtu ? String(editTunnel.mtu) : "");
         setEtBackupPeers(Array.isArray(editTunnel.backup_peers) ? editTunnel.backup_peers.join(", ") : "");
         setEtExternalNode(editTunnel.external_node || "");
+        setAdvancedOpen(true);
       }
       return;
     }
 
+    setAdvancedOpen(true);
     loadDefaults(side, mode);
   }, [open, editTunnel, mode]);
 
@@ -217,10 +229,11 @@ export const TunnelModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="glass-card-strong modal-panel">
+    <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={onClose}>
+      <div className="glass-card-strong modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="page-header" style={{ marginBottom: 16 }}>
-          <div>
+          <div className="page-title-row">
+            <span className="page-marker" aria-hidden="true" />
             <h2 className="page-title" style={{ fontSize: 18 }}>
               {isEdit ? `${t.edit}: ${editTunnel?.name}` : `${t.newTunnel} (${activeMode.toUpperCase()})`}
             </h2>
@@ -233,7 +246,13 @@ export const TunnelModal: React.FC<Props> = ({
         <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           {!isEdit && (
             <>
-              <div className="seg-control" role="group" aria-label={t.engineLabel}>
+              <div
+                className="seg-control seg-2"
+                role="group"
+                aria-label={t.engineLabel}
+                style={{ "--seg-idx": selectedMode === "l2tpv3" ? 0 : 1 } as React.CSSProperties}
+              >
+                <span className="seg-thumb" aria-hidden="true" />
                 <button
                   type="button"
                   className={`seg-btn ${selectedMode === "l2tpv3" ? "active" : ""}`}
@@ -285,203 +304,239 @@ export const TunnelModal: React.FC<Props> = ({
             </>
           )}
 
-          {activeMode === "l2tpv3" ? (
-            <>
-              <div className="grid grid-2">
-                <div className="field">
-                  <label className="field-label">Local Public IP</label>
-                  <input className="input mono" value={localIp} onChange={(e) => setLocalIp(e.target.value)} required />
-                </div>
-                <div className="field">
-                  <label className="field-label">Remote Public IP</label>
-                  <input className="input mono" value={remoteIp} onChange={(e) => setRemoteIp(e.target.value)} required placeholder="5.6.7.8" />
-                </div>
-              </div>
-
-              <div className="grid grid-2">
-                <div className="field">
-                  <label className="field-label">Tunnel Interface IP (/30)</label>
-                  <input
-                    className="input mono"
-                    value={interfaceIp}
-                    onChange={(e) => setInterfaceIp(e.target.value)}
-                    onBlur={() => checkSubnet(interfaceIp)}
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label className="field-label">Remote Forward Target IP</label>
-                  <input className="input mono" value={remoteForwardIp} onChange={(e) => setRemoteForwardIp(e.target.value)} required />
-                </div>
-              </div>
-
-              <div className="grid grid-2">
-                <div className="field">
-                  <label className="field-label">Encapsulation</label>
-                  <select className="select" value={encapType} onChange={(e) => setEncapType(e.target.value as "ip" | "udp")}>
-                    <option value="ip">IP (Direct)</option>
-                    <option value="udp">UDP</option>
-                  </select>
-                </div>
-                {encapType === "udp" && (
+          <div key={activeMode} className="mode-pane-enter" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {activeMode === "l2tpv3" ? (
+              <>
+                <div className="grid grid-2">
                   <div className="field">
-                    <label className="field-label">UDP Port</label>
-                    <input className="input mono" type="number" min={1} max={65535} value={udpPort} onChange={(e) => setUdpPort(Number(e.target.value))} required />
+                    <label className="field-label">Local Public IP</label>
+                    <input className="input mono" value={localIp} onChange={(e) => setLocalIp(e.target.value)} required />
                   </div>
-                )}
-              </div>
+                  <div className="field">
+                    <label className="field-label">Remote Public IP</label>
+                    <input className="input mono" value={remoteIp} onChange={(e) => setRemoteIp(e.target.value)} required placeholder="5.6.7.8" />
+                  </div>
+                </div>
 
-              <div className="grid grid-4">
-                <div className="field">
-                  <label className="field-label">Tunnel ID</label>
-                  <input className="input mono" type="number" min={1} value={tunnelId} onChange={(e) => setTunnelId(Number(e.target.value))} required />
-                </div>
-                <div className="field">
-                  <label className="field-label">Peer Tunnel ID</label>
-                  <input className="input mono" type="number" min={1} value={peerTunnelId} onChange={(e) => setPeerTunnelId(Number(e.target.value))} required />
-                </div>
-                <div className="field">
-                  <label className="field-label">Session ID</label>
-                  <input className="input mono" type="number" min={1} value={sessionId} onChange={(e) => setSessionId(Number(e.target.value))} required />
-                </div>
-                <div className="field">
-                  <label className="field-label">Peer Session ID</label>
-                  <input className="input mono" type="number" min={1} value={peerSessionId} onChange={(e) => setPeerSessionId(Number(e.target.value))} required />
-                </div>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="grid grid-2">
-                <div className="field">
-                  <label className="field-label">Tunnel Interface IP</label>
-                  <input
-                    className="input mono"
-                    value={localIp}
-                    onChange={(e) => setLocalIp(e.target.value)}
-                    onBlur={() => checkSubnet(localIp)}
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label className="field-label">Peer Public IP</label>
-                  <input className="input mono" value={remoteIp} onChange={(e) => setRemoteIp(e.target.value)} required placeholder="5.6.7.8" />
-                </div>
-              </div>
-
-              <div className="grid grid-3">
-                <div className="field">
-                  <label className="field-label">Transport Protocol</label>
-                  <select className="select" value={etProtocol} onChange={(e) => setEtProtocol(e.target.value)}>
-                    <option value="tcp">TCP</option>
-                    <option value="udp">UDP</option>
-                    <option value="ws">WebSocket (WS)</option>
-                    <option value="wss">WebSocket TLS (WSS)</option>
-                    <option value="wg">WireGuard (WG)</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label className="field-label">Mesh Port</label>
-                  <input className="input mono" type="number" min={1} max={65535} value={etPort} onChange={(e) => setEtPort(Number(e.target.value))} required />
-                </div>
-                <div className="field">
-                  <label className="field-label">Remote Forward IP</label>
-                  <input className="input mono" value={remoteForwardIp} onChange={(e) => setRemoteForwardIp(e.target.value)} required />
-                </div>
-              </div>
-
-              <div className="grid grid-3">
-                <div className="field">
-                  <label className="field-label">Network Secret</label>
-                  <div style={{ position: "relative" }}>
+                <div className="grid grid-2">
+                  <div className="field">
+                    <label className="field-label">Tunnel Interface IP (/30)</label>
                     <input
                       className="input mono"
-                      type={showSecret ? "text" : "password"}
-                      style={{ paddingInlineEnd: 38 }}
-                      value={etSecret}
-                      onChange={(e) => setEtSecret(e.target.value)}
+                      value={interfaceIp}
+                      onChange={(e) => setInterfaceIp(e.target.value)}
+                      onBlur={() => checkSubnet(interfaceIp)}
                       required
                     />
-                    <button
-                      type="button"
-                      className="btn btn-icon btn-sm"
-                      onClick={() => setShowSecret(!showSecret)}
-                      aria-label="Toggle secret visibility"
-                      style={{ position: "absolute", insetInlineEnd: 4, top: 4, width: 30, height: 30, border: "none", background: "transparent" }}
-                    >
-                      {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Remote Forward Target IP</label>
+                    <input className="input mono" value={remoteForwardIp} onChange={(e) => setRemoteForwardIp(e.target.value)} required />
                   </div>
                 </div>
-                <div className="field">
-                  <label className="field-label">Hostname</label>
-                  <input className="input mono" value={etHostname} onChange={(e) => setEtHostname(e.target.value)} required />
-                </div>
-                <div className="field">
-                  <label className="field-label">Custom MTU (optional)</label>
-                  <input className="input mono" type="number" min={576} max={9000} value={etMtu} onChange={(e) => setEtMtu(e.target.value)} placeholder="Auto" />
-                </div>
-              </div>
 
-              <div className="grid grid-2">
-                <div className="field">
-                  <label className="field-label">Backup Peers (comma-separated)</label>
-                  <input className="input mono" value={etBackupPeers} onChange={(e) => setEtBackupPeers(e.target.value)} placeholder="1.2.3.4, wss://relay.site:2070" />
+                <div className="grid grid-2">
+                  <div className="field">
+                    <label className="field-label">Encapsulation</label>
+                    <select className="select" value={encapType} onChange={(e) => setEncapType(e.target.value as "ip" | "udp")}>
+                      <option value="ip">IP (Direct)</option>
+                      <option value="udp">UDP</option>
+                    </select>
+                  </div>
+                  <div className={`collapse-panel ${encapType === "udp" ? "open" : ""}`}>
+                    <div className="collapse-inner">
+                      <div className="field">
+                        <label className="field-label">UDP Port</label>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={udpPort}
+                          onChange={(e) => setUdpPort(Number(e.target.value))}
+                          required={encapType === "udp"}
+                        />
+                      </div>
+                    </div>
+                  </div>
                 </div>
-                <div className="field">
-                  <label className="field-label">Relay / External Node (-e)</label>
-                  <input className="input mono" value={etExternalNode} onChange={(e) => setEtExternalNode(e.target.value)} placeholder="tcp://public.easytier.top:11010" />
+
+                <div className="grid grid-4">
+                  <div className="field">
+                    <label className="field-label">Tunnel ID</label>
+                    <input className="input mono" type="number" min={1} value={tunnelId} onChange={(e) => setTunnelId(Number(e.target.value))} required />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Peer Tunnel ID</label>
+                    <input className="input mono" type="number" min={1} value={peerTunnelId} onChange={(e) => setPeerTunnelId(Number(e.target.value))} required />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Session ID</label>
+                    <input className="input mono" type="number" min={1} value={sessionId} onChange={(e) => setSessionId(Number(e.target.value))} required />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Peer Session ID</label>
+                    <input className="input mono" type="number" min={1} value={peerSessionId} onChange={(e) => setPeerSessionId(Number(e.target.value))} required />
+                  </div>
                 </div>
-              </div>
+              </>
+            ) : (
+              <>
+                <div className="grid grid-2">
+                  <div className="field">
+                    <label className="field-label">Tunnel Interface IP</label>
+                    <input
+                      className="input mono"
+                      value={localIp}
+                      onChange={(e) => setLocalIp(e.target.value)}
+                      onBlur={() => checkSubnet(localIp)}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Peer Public IP</label>
+                    <input className="input mono" value={remoteIp} onChange={(e) => setRemoteIp(e.target.value)} required placeholder="5.6.7.8" />
+                  </div>
+                </div>
 
-              <div className="grid grid-2">
-                <label className="checkbox-row">
-                  <input type="checkbox" checked={etDisableEnc} onChange={(e) => setEtDisableEnc(e.target.checked)} />
-                  <span>Disable Encryption (-u)</span>
-                </label>
-                <label className="checkbox-row">
-                  <input type="checkbox" checked={etLatencyFirst} onChange={(e) => setEtLatencyFirst(e.target.checked)} />
-                  <span>Latency-First Routing</span>
-                </label>
-              </div>
-            </>
-          )}
+                <div className="grid grid-3">
+                  <div className="field">
+                    <label className="field-label">Transport Protocol</label>
+                    <select className="select" value={etProtocol} onChange={(e) => setEtProtocol(e.target.value)}>
+                      <option value="tcp">TCP</option>
+                      <option value="udp">UDP</option>
+                      <option value="ws">WebSocket (WS)</option>
+                      <option value="wss">WebSocket TLS (WSS)</option>
+                      <option value="wg">WireGuard (WG)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Mesh Port</label>
+                    <input className="input mono" type="number" min={1} max={65535} value={etPort} onChange={(e) => setEtPort(Number(e.target.value))} required />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Remote Forward IP</label>
+                    <input className="input mono" value={remoteForwardIp} onChange={(e) => setRemoteForwardIp(e.target.value)} required />
+                  </div>
+                </div>
 
-          {conflictMsg && (
-            <div className="pill pill-warning" style={{ height: "auto", padding: "10px 12px", borderRadius: 12, whiteSpace: "normal", flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <AlertTriangle size={15} />
-                <span>{t.routeWarning}: {conflictMsg}</span>
-              </div>
-              {freeSubnets.length > 0 && (
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                  <span style={{ fontSize: 11.5 }}>{t.suggestedSubnets}</span>
-                  {freeSubnets.map((sub) => (
-                    <button
-                      key={sub}
-                      type="button"
-                      className="btn btn-sm mono"
-                      onClick={() => {
-                        const base = sub.split("/")[0].split(".");
-                        const ip1 = `${base[0]}.${base[1]}.${base[2]}.${Number(base[3]) + 1}`;
-                        const ip2 = `${base[0]}.${base[1]}.${base[2]}.${Number(base[3]) + 2}`;
-                        if (activeMode === "l2tpv3") {
-                          setInterfaceIp(`${ip1}/30`);
-                          setRemoteForwardIp(ip2);
-                        } else {
-                          setLocalIp(ip1);
-                          setRemoteForwardIp(ip2);
-                        }
-                        setConflictMsg(null);
-                      }}
-                    >
-                      {sub}
-                    </button>
-                  ))}
+                <div className="grid grid-3">
+                  <div className="field">
+                    <label className="field-label">Network Secret</label>
+                    <div style={{ position: "relative" }}>
+                      <input
+                        className="input mono"
+                        type={showSecret ? "text" : "password"}
+                        style={{ paddingInlineEnd: 38 }}
+                        value={etSecret}
+                        onChange={(e) => setEtSecret(e.target.value)}
+                        required
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-icon btn-sm"
+                        onClick={() => setShowSecret(!showSecret)}
+                        aria-label="Toggle secret visibility"
+                        style={{ position: "absolute", insetInlineEnd: 4, top: 4, width: 30, height: 30, border: "none", background: "transparent" }}
+                      >
+                        {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Hostname</label>
+                    <input className="input mono" value={etHostname} onChange={(e) => setEtHostname(e.target.value)} required />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Custom MTU (optional)</label>
+                    <input className="input mono" type="number" min={576} max={9000} value={etMtu} onChange={(e) => setEtMtu(e.target.value)} placeholder="Auto" />
+                  </div>
+                </div>
+
+                <div className="accordion-card">
+                  <button
+                    type="button"
+                    className="accordion-trigger"
+                    aria-expanded={advancedOpen}
+                    onClick={() => setAdvancedOpen((v) => !v)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      <SlidersHorizontal size={14} />
+                      <span>{t.advancedOptions}</span>
+                    </span>
+                    <ChevronDown size={15} className={`accordion-chevron ${advancedOpen ? "open" : ""}`} />
+                  </button>
+                  <div className={`collapse-panel ${advancedOpen ? "open" : ""}`}>
+                    <div className="collapse-inner">
+                      <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 10 }}>
+                        <div className="grid grid-2">
+                          <div className="field">
+                            <label className="field-label">Backup Peers (comma-separated)</label>
+                            <input className="input mono" value={etBackupPeers} onChange={(e) => setEtBackupPeers(e.target.value)} placeholder="1.2.3.4, wss://relay.site:2070" />
+                          </div>
+                          <div className="field">
+                            <label className="field-label">Relay / External Node (-e)</label>
+                            <input className="input mono" value={etExternalNode} onChange={(e) => setEtExternalNode(e.target.value)} placeholder="tcp://public.easytier.top:11010" />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-2">
+                          <label className="checkbox-row">
+                            <input type="checkbox" checked={etDisableEnc} onChange={(e) => setEtDisableEnc(e.target.checked)} />
+                            <span>Disable Encryption (-u)</span>
+                          </label>
+                          <label className="checkbox-row">
+                            <input type="checkbox" checked={etLatencyFirst} onChange={(e) => setEtLatencyFirst(e.target.checked)} />
+                            <span>Latency-First Routing</span>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className={`collapse-panel ${conflictMsg ? "open" : ""}`}>
+            <div className="collapse-inner">
+              {conflictMsg && (
+                <div className="pill pill-warning" style={{ height: "auto", padding: "10px 12px", borderRadius: 12, whiteSpace: "normal", flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <AlertTriangle size={15} />
+                    <span>{t.routeWarning}: {conflictMsg}</span>
+                  </div>
+                  {freeSubnets.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                      <span style={{ fontSize: 11.5 }}>{t.suggestedSubnets}</span>
+                      {freeSubnets.map((sub) => (
+                        <button
+                          key={sub}
+                          type="button"
+                          className="btn btn-sm mono"
+                          onClick={() => {
+                            const base = sub.split("/")[0].split(".");
+                            const ip1 = `${base[0]}.${base[1]}.${base[2]}.${Number(base[3]) + 1}`;
+                            const ip2 = `${base[0]}.${base[1]}.${base[2]}.${Number(base[3]) + 2}`;
+                            if (activeMode === "l2tpv3") {
+                              setInterfaceIp(`${ip1}/30`);
+                              setRemoteForwardIp(ip2);
+                            } else {
+                              setLocalIp(ip1);
+                              setRemoteForwardIp(ip2);
+                            }
+                            setConflictMsg(null);
+                          }}
+                        >
+                          {sub}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          )}
+          </div>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 6 }}>
             <button type="button" className="btn" onClick={onClose}>

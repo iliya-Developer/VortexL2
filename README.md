@@ -11,16 +11,16 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.3.3
+                                    v4.4.0
 ```
 
 ## ✨ Features
 
-- 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Bilingual EN/FA (RTL) responsive web UI with real-time throughput chart, tunnel CRUD, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
-- 🔧 **Interactive Rich TUI** with live mode switching (`L2TPv3 ↔ EasyTier`) and **Edit Tunnel** support
-- 📊 **Live Monitor (`rich.live`)**: Real-time RX/TX Mbps throughput, ping latency, total traffic, and active port connections
+- 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Bilingual EN/FA (RTL) responsive web UI with fluid sliding drawers/tabs, real-time throughput chart, live topology map, simultaneous L2TPv3 + EasyTier management, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
+- 🔧 **Unified Rich TUI**: Manage both **L2TPv3** and **EasyTier** tunnels simultaneously from one menu — choose tunnel type when creating a tunnel, with **Edit Tunnel** support
+- 📊 **Live Monitor (`rich.live`)**: Real-time RX/TX Mbps throughput, ping latency, total traffic, and active port connections across all tunnels
 - 🤖 **Non-Interactive CLI**: `vortexl2 status --json`, `vortexl2 list --json`, `vortexl2 restart [name|all|forwards]`, `vortexl2 monitor`
-- 🌐 **Two Tunnel Engines:**
+- 🌐 **Simultaneous Dual Tunnel Engines:**
   - **L2TPv3** (IP or UDP encapsulation, automatic unique `/30` subnets & tunnel/session IDs)
   - **EasyTier** (multi-tunnel with isolated RPC portals, selectable transport `tcp`/`udp`/`ws`/`wss`/`wg`, backup peers & relay node `-e`, optional encryption toggle, `--latency-first`, custom MTU)
 - 🚀 **Three Port Forwarding Engines:**
@@ -30,7 +30,7 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
 - 🩺 **Diagnostics & Watchdog:**
   - Real end-to-end ping latency & RX/TX traffic counters in tunnel lists
   - Automatic `ip route` subnet conflict detection & free subnet suggestions
-  - Built-in `vortexl2-watchdog.service` management & live health report
+  - Built-in `vortexl2-watchdog.service` management & live health report for both L2TPv3 and EasyTier
 - 🌍 **DNS Manager:** Concurrent DNS latency scanner with real answer validation & auto-check cron
 
 ## 📦 Installation
@@ -45,34 +45,29 @@ The installer automatically sets up **all prerequisites** in one step (no prompt
 - **Port Forwarding** engines (`nftables`, `socat`, `haproxy`)
 - **Web Control Panel** (`fastapi`, `uvicorn`, `vortexl2-web.service`)
 
-You can switch between **L2TPv3** and **EasyTier** anytime from the Web Panel or TUI without reinstalling.
+Both **L2TPv3** and **EasyTier** run simultaneously — simply choose the tunnel type when creating a tunnel in the Web Panel or TUI.
 
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.3.3
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.4.0
 ```
 
 ## 🚀 Quick Start
 
 ```bash
-sudo vortexl2                 # Interactive TUI panel
+sudo vortexl2                 # Unified interactive TUI panel
 sudo vortexl2 web --port 8080 # Start Liquid Glass Web Panel
-sudo vortexl2 status --json   # Machine-readable status
-sudo vortexl2 list --json     # List tunnels as JSON
+sudo vortexl2 status --json   # Machine-readable status (L2TPv3 + EasyTier)
+sudo vortexl2 list --json     # List all tunnels as JSON
 sudo vortexl2 restart all     # Restart all active tunnels
 sudo vortexl2 monitor         # Real-time traffic & ping dashboard
 ```
 
-### L2TPv3 Mode
-1. **Create Tunnel** → Select `IRAN` or `KHAREJ` (unique subnets & IDs are auto-allocated for multi-tunnel setups)
-2. **Port Forwards** → Choose `nftables` (TCP/UDP), `socat` (TCP/UDP), or `haproxy` (TCP) and add ports
-3. **Edit Tunnel / Health & Watchdog / Switch Mode** directly from the main menu
-
-### EasyTier Mode
-1. **Create EasyTier Tunnel** → Select `IRAN` or `KHAREJ`, transport (`tcp`/`udp`/`ws`/`wss`/`wg`), port, and secret
-2. **Port Forwards** → Choose `nftables`, `socat`, or `haproxy` and add TCP/UDP ports
-3. **Tunnel Auto-Restart / DNS Manager / Health & Watchdog** from the menu
+### Creating & Managing Tunnels
+1. **Create Tunnel** → Choose **L2TPv3** or **EasyTier**, select `IRAN` or `KHAREJ`, and configure endpoints (unique subnets, ports & IDs are auto-allocated)
+2. **Port Forwards** → Choose `nftables` (TCP/UDP), `socat` (TCP/UDP), or `haproxy` (TCP) and forward ports to any L2TPv3 or EasyTier tunnel simultaneously
+3. **Edit / Restart / Watchdog / DNS** directly from the Web Panel or unified TUI menu
 
 ## 📋 Multi-Tunnel Configuration Example (L2TPv3)
 

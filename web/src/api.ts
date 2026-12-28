@@ -1,5 +1,6 @@
 export interface TunnelTelemetry {
   name: string;
+  type: "l2tpv3" | "easytier";
   interface: string;
   local_ip: string;
   remote_ip: string;
@@ -41,7 +42,7 @@ export interface HostMetrics {
 
 export interface OverviewResponse {
   version: string;
-  tunnel_mode: "l2tpv3" | "easytier";
+  engines?: string[];
   forward_mode: "none" | "haproxy" | "socat" | "nftables";
   timestamp: string;
   local_public_ip: string | null;
@@ -54,6 +55,7 @@ export interface OverviewResponse {
   forwards: ForwardItem[];
   services: {
     tunnel: string;
+    easytier?: string;
     forward_daemon: string;
     watchdog: string;
     haproxy: string;

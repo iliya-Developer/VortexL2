@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeftRight,
   Check,
+  ChevronDown,
   Copy,
   Cpu,
   Eye,
@@ -25,6 +26,7 @@ import {
 } from "lucide-react";
 import { apiFetch, copyToClipboard, formatBytes, formatUptime, OverviewResponse } from "./api";
 import { Lang, translations } from "./i18n";
+import { installLiquidRipples } from "./motion";
 import { HudBackdrop } from "./components/HudBackdrop";
 import { LiveTopologyMap } from "./components/LiveTopologyMap";
 import { RadialGauge } from "./components/RadialGauge";
@@ -59,7 +61,8 @@ export function App() {
   const [history, setHistory] = useState<TrafficPoint[]>([]);
   const [l2tpTunnels, setL2tpTunnels] = useState<Record<string, any>[]>([]);
   const [etTunnels, setEtTunnels] = useState<Record<string, any>[]>([]);
-  const [tunnelViewMode, setTunnelViewMode] = useState<"l2tpv3" | "easytier">("l2tpv3");
+  const [tunnelFilter, setTunnelFilter] = useState<"all" | "l2tpv3" | "easytier">("all");
+  const [collapsedPeers, setCollapsedPeers] = useState<Record<string, boolean>>({});
 
   // Modals
   const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
@@ -108,6 +111,21 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    return installLiquidRipples();
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setDrawerOpen(false);
+        setDeleteTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
     localStorage.setItem("vortexl2_lang", lang);
@@ -130,15 +148,15 @@ export function App() {
       const totalRx = data.tunnels.reduce((s, x) => s + (x.rx_mbps || 0), 0);
       const totalTx = data.tunnels.reduce((s, x) => s + (x.tx_mbps || 0), 0);
       setHistory((prev) => [...prev.slice(-29), { time: data.timestamp, rxMbps: totalRx, txMbps: totalTx }]);
-      if (!fwdTunnel && data.tunnels.length > 0) {
-        setFwdTunnel(data.tunnels[0].name);
+      if (data.tunnels.length > 0) {
+        setFwdTunnel((prev) => prev || data.tunnels[0].name);
       }
     } catch (err: any) {
       if (String(err.message).includes("401") || String(err.message).includes("Authentication")) {
         setAuthenticated(false);
       }
     }
-  }, [fwdTunnel]);
+  }, []);
 
   const refreshTunnels = useCallback(async () => {
     try {
@@ -190,17 +208,11 @@ export function App() {
   }, [authenticated, liveEnabled, refreshOverview]);
 
   useEffect(() => {
-    if (overview?.tunnel_mode) {
-      setTunnelViewMode(overview.tunnel_mode);
-    }
-  }, [overview?.tunnel_mode]);
-
-  useEffect(() => {
     if (!authenticated) return;
     if (tab === "tunnels" || tab === "overview") refreshTunnels();
     if (tab === "dns") refreshDns();
     if (tab === "logs") refreshLogs();
-  }, [authenticated, tab, overview?.tunnel_mode, refreshTunnels, refreshDns, refreshLogs]);
+  }, [authenticated, tab, refreshTunnels, refreshDns, refreshLogs]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -225,23 +237,6 @@ export function App() {
     setAuthenticated(false);
   };
 
-  const handleSwitchTunnelMode = async (explicitTarget?: "l2tpv3" | "easytier") => {
-    if (!overview) return;
-    const target = explicitTarget || (overview.tunnel_mode === "l2tpv3" ? "easytier" : "l2tpv3");
-    try {
-      const res = await apiFetch<{ message: string }>("/api/mode/tunnel", {
-        method: "POST",
-        body: JSON.stringify({ tunnel_mode: target }),
-      });
-      pushToast("positive", res.message);
-      setTunnelViewMode(target);
-      await refreshOverview();
-      await refreshTunnels();
-    } catch (err: any) {
-      pushToast("negative", err.message);
-    }
-  };
-
   const handleSwitchForwardMode = async (mode: string) => {
     try {
       const res = await apiFetch<{ message: string }>("/api/mode/forward", {
@@ -256,8 +251,7 @@ export function App() {
     }
   };
 
-  const handleRestartTunnel = async (name: string, explicitMode?: "l2tpv3" | "easytier") => {
-    const mode = explicitMode || overview?.tunnel_mode || "l2tpv3";
+  const handleRestartTunnel = async (name: string, mode: "l2tpv3" | "easytier") => {
     try {
       const res = await apiFetch<{ message: string }>(`/api/tunnels/${mode}/${encodeURIComponent(name)}/restart`, {
         method: "POST",
@@ -514,6 +508,10 @@ export function App() {
   const activeForwardsCount = overview?.forwards.filter((f) => f.active).length || 0;
   const totalForwardsCount = overview?.forwards.length || 0;
 
+  const l2tpCount = overview?.tunnel_counts?.l2tpv3 ?? l2tpTunnels.length;
+  const etCount = overview?.tunnel_counts?.easytier ?? etTunnels.length;
+  const activeNavIdx = Math.max(0, navItems.findIndex((x) => x.id === tab));
+
   const renderSidebarContent = (isMobile = false) => (
     <>
       <div className="brand-row" style={{ justifyContent: "space-between" }}>
@@ -523,7 +521,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">{t.appTitle}</div>
-            <div className="brand-sub mono">v{overview?.version || "4.2.0"}</div>
+            <div className="brand-sub mono">v{overview?.version || "4.4.0"}</div>
           </div>
         </div>
         {isMobile && (
@@ -534,11 +532,17 @@ export function App() {
       </div>
 
       <div style={{ marginBottom: 12, paddingInline: 4, display: "flex", gap: 6, flexWrap: "wrap" }}>
-        <span className="pill pill-accent mono">{(overview?.tunnel_mode || "l2tpv3").toUpperCase()}</span>
+        <span className="pill pill-udp mono">L2TPv3 · {l2tpCount}</span>
+        <span className="pill pill-accent mono">ET · {etCount}</span>
         <span className="pill pill-neutral mono">{(overview?.forward_mode || "none").toUpperCase()}</span>
       </div>
 
-      <nav className="nav-list" aria-label="Main navigation">
+      <nav
+        className="nav-list"
+        aria-label="Main navigation"
+        style={{ "--nav-idx": activeNavIdx } as React.CSSProperties}
+      >
+        <span className="nav-slider" aria-hidden="true" />
         {navItems.map((item) => (
           <button
             key={item.id}
@@ -574,7 +578,16 @@ export function App() {
     </>
   );
 
-  const activeTunnelList = tunnelViewMode === "easytier" ? etTunnels : l2tpTunnels;
+  const allTunnelCards: Array<Record<string, any> & { _type: "l2tpv3" | "easytier" }> = [
+    ...l2tpTunnels.map((x): Record<string, any> & { _type: "l2tpv3" | "easytier" } => ({ ...x, _type: "l2tpv3" })),
+    ...etTunnels.map((x): Record<string, any> & { _type: "l2tpv3" | "easytier" } => ({ ...x, _type: "easytier" })),
+  ].sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  const filteredTunnelCards =
+    tunnelFilter === "all"
+      ? allTunnelCards
+      : allTunnelCards.filter((x) => x._type === tunnelFilter);
+  const filterIdx = tunnelFilter === "all" ? 0 : tunnelFilter === "l2tpv3" ? 1 : 2;
+
   const host = overview?.host;
   const peakMbps = history.reduce((m, p) => Math.max(m, p.rxMbps + p.txMbps), 0);
   const tunnelHealthPct = totalTunnelsCount > 0 ? Math.round((activeTunnelsCount / totalTunnelsCount) * 100) : 0;
@@ -585,13 +598,15 @@ export function App() {
       <div className="app-shell">
       <aside className="sidebar">{renderSidebarContent(false)}</aside>
 
-      {drawerOpen && (
-        <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)}>
-          <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
-            {renderSidebarContent(true)}
-          </div>
+      <div
+        className={`drawer-backdrop ${drawerOpen ? "open" : ""}`}
+        aria-hidden={!drawerOpen}
+        onClick={() => setDrawerOpen(false)}
+      >
+        <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+          {renderSidebarContent(true)}
         </div>
-      )}
+      </div>
 
       <div className="main-area">
         <header className="mobile-topbar">
@@ -600,7 +615,7 @@ export function App() {
               <Menu size={17} />
             </button>
             <span style={{ fontWeight: 700 }}>{t.appTitle}</span>
-            <span className="pill pill-accent mono">{(overview?.tunnel_mode || "l2tpv3").toUpperCase()}</span>
+            <span className="pill pill-accent mono">L2TP + ET</span>
           </div>
           <button type="button" className="btn btn-sm" onClick={() => setLang(lang === "en" ? "fa" : "en")}>
             {lang === "en" ? "فارسی" : "EN"}
@@ -608,6 +623,7 @@ export function App() {
         </header>
 
         <main className="canvas">
+          <div key={tab} className="tab-stage">
           {/* OVERVIEW TAB */}
           {tab === "overview" && (
             <>
@@ -632,16 +648,12 @@ export function App() {
                     {liveEnabled ? <Pause size={14} /> : <Play size={14} />}
                     <span>{liveEnabled ? t.liveOn : t.livePaused}</span>
                   </button>
-                  <button type="button" className="btn" onClick={() => handleSwitchTunnelMode()}>
-                    <ArrowLeftRight size={14} />
-                    <span>{t.switchMode}</span>
-                  </button>
                   <button
                     type="button"
                     className="btn btn-primary"
                     onClick={() => {
                       setEditTunnelObj(null);
-                      setTunnelModalMode(overview?.tunnel_mode || "l2tpv3");
+                      setTunnelModalMode("l2tpv3");
                       setTunnelModalOpen(true);
                     }}
                   >
@@ -745,20 +757,10 @@ export function App() {
                     { label: "Forward Daemon", state: overview?.services.forward_daemon || "inactive" },
                     { label: "Watchdog", state: overview?.services.watchdog || "inactive" },
                     { label: "L2TPv3 Service", state: overview?.services.tunnel || "inactive" },
+                    { label: "EasyTier Mesh", state: overview?.services.easytier || "inactive" },
                     { label: "HAProxy", state: overview?.services.haproxy || "inactive" },
                   ].map((svc) => (
-                    <div
-                      key={svc.label}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        padding: "10px 12px",
-                        borderRadius: 12,
-                        background: "rgba(10, 9, 20, 0.56)",
-                        border: "1px solid var(--glass-border)",
-                      }}
-                    >
+                    <div key={svc.label} className="service-row">
                       <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
                         <span className={`status-diamond ${svc.state === "active" ? "ok" : "down"}`} />
                         <span style={{ fontSize: 13, fontWeight: 500 }}>{svc.label}</span>
@@ -783,15 +785,14 @@ export function App() {
                   tunnels={overview?.tunnels || []}
                   hostname={host?.hostname || "vortex"}
                   publicIp={overview?.local_public_ip || null}
-                  tunnelMode={overview?.tunnel_mode || "l2tpv3"}
                   thisServerLabel={t.thisServer}
                   noTunnelsLabel={t.noTunnels}
-                  onSelectTunnel={(tunName) => {
-                    const list = overview?.tunnel_mode === "easytier" ? etTunnels : l2tpTunnels;
+                  onSelectTunnel={(tunName, tunType) => {
+                    const list = tunType === "easytier" ? etTunnels : l2tpTunnels;
                     const found = list.find((x) => x.name === tunName);
                     if (found) {
                       setEditTunnelObj(found);
-                      setTunnelModalMode(overview?.tunnel_mode || "l2tpv3");
+                      setTunnelModalMode(tunType);
                       setTunnelModalOpen(true);
                     } else {
                       setTab("tunnels");
@@ -812,6 +813,7 @@ export function App() {
                       <thead>
                         <tr>
                           <th>{t.colName}</th>
+                          <th>{t.colType}</th>
                           <th>{t.colInterface}</th>
                           <th>{t.colTarget}</th>
                           <th>{t.colStatus}</th>
@@ -830,6 +832,11 @@ export function App() {
                                 <span>{tun.name}</span>
                               </div>
                             </td>
+                            <td>
+                              <span className={`pill ${tun.type === "easytier" ? "pill-accent" : "pill-udp"} mono`} style={{ height: 20, fontSize: 10 }}>
+                                {(tun.type || "l2tpv3").toUpperCase()}
+                              </span>
+                            </td>
                             <td><span className="mono">{tun.interface}</span></td>
                             <td><span className="mono">{tun.remote_ip}</span></td>
                             <td>
@@ -846,7 +853,7 @@ export function App() {
                               <span className="num">{formatBytes(tun.rx_bytes)} / {formatBytes(tun.tx_bytes)}</span>
                             </td>
                             <td className="num-col">
-                              <button type="button" className="btn btn-sm" onClick={() => handleRestartTunnel(tun.name)}>
+                              <button type="button" className="btn btn-sm" onClick={() => handleRestartTunnel(tun.name, tun.type || "l2tpv3")}>
                                 <RefreshCw size={13} />
                                 <span>{t.restart}</span>
                               </button>
@@ -872,11 +879,27 @@ export function App() {
                   </div>
                 </div>
                 <div className="header-actions">
-                  <div className="seg-control" role="group" aria-label={t.engineLabel}>
+                  <div
+                    className="seg-control seg-3"
+                    role="group"
+                    aria-label={t.engineLabel}
+                    style={{ "--seg-idx": filterIdx } as React.CSSProperties}
+                  >
+                    <span className="seg-thumb" aria-hidden="true" />
                     <button
                       type="button"
-                      className={`seg-btn ${tunnelViewMode === "l2tpv3" ? "active" : ""}`}
-                      onClick={() => setTunnelViewMode("l2tpv3")}
+                      className={`seg-btn ${tunnelFilter === "all" ? "active" : ""}`}
+                      onClick={() => setTunnelFilter("all")}
+                    >
+                      <span>{t.filterAll}</span>
+                      <span className="pill pill-neutral num" style={{ height: 18, paddingInline: 6, fontSize: 10.5 }}>
+                        {allTunnelCards.length}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${tunnelFilter === "l2tpv3" ? "active" : ""}`}
+                      onClick={() => setTunnelFilter("l2tpv3")}
                     >
                       <span>L2TPv3</span>
                       <span className="pill pill-neutral num" style={{ height: 18, paddingInline: 6, fontSize: 10.5 }}>
@@ -885,8 +908,8 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      className={`seg-btn ${tunnelViewMode === "easytier" ? "active" : ""}`}
-                      onClick={() => setTunnelViewMode("easytier")}
+                      className={`seg-btn ${tunnelFilter === "easytier" ? "active" : ""}`}
+                      onClick={() => setTunnelFilter("easytier")}
                     >
                       <span>EasyTier</span>
                       <span className="pill pill-neutral num" style={{ height: 18, paddingInline: 6, fontSize: 10.5 }}>
@@ -894,18 +917,12 @@ export function App() {
                       </span>
                     </button>
                   </div>
-                  {tunnelViewMode !== overview?.tunnel_mode && (
-                    <button type="button" className="btn" onClick={() => handleSwitchTunnelMode(tunnelViewMode)}>
-                      <ArrowLeftRight size={14} />
-                      <span>{t.activateEngine}</span>
-                    </button>
-                  )}
                   <button
                     type="button"
                     className="btn btn-primary"
                     onClick={() => {
                       setEditTunnelObj(null);
-                      setTunnelModalMode(tunnelViewMode);
+                      setTunnelModalMode(tunnelFilter === "easytier" ? "easytier" : "l2tpv3");
                       setTunnelModalOpen(true);
                     }}
                   >
@@ -915,22 +932,25 @@ export function App() {
                 </div>
               </div>
 
-              {!activeTunnelList.length ? (
+              {!filteredTunnelCards.length ? (
                 <div className="glass-card">
                   <p style={{ color: "var(--ink-muted)", margin: 0 }}>{t.noTunnels}</p>
                 </div>
               ) : (
-                <div className="grid grid-2">
-                  {activeTunnelList.map((tun) => (
-                    <div key={tun.name} className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14, height: "100%" }}>
+                <div key={tunnelFilter} className="grid grid-2 mode-pane-enter">
+                  {filteredTunnelCards.map((tun) => {
+                    const ttype = tun._type;
+                    const peersOpen = !collapsedPeers[tun.name];
+                    return (
+                    <div key={tun.name} className="glass-card tunnel-card" style={{ display: "flex", flexDirection: "column", gap: 14, height: "100%" }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
                         <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
                           <span className={`status-diamond ${tun.running ? "ok" : "down"}`} style={{ marginTop: 7 }} />
                           <div>
                             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                               <span style={{ fontSize: 16, fontWeight: 700 }}>{tun.name}</span>
-                              <span className={`pill ${tunnelViewMode === "easytier" ? "pill-accent" : "pill-udp"} mono`} style={{ height: 20, fontSize: 10 }}>
-                                {tunnelViewMode.toUpperCase()}
+                              <span className={`pill ${ttype === "easytier" ? "pill-accent" : "pill-udp"} mono`} style={{ height: 20, fontSize: 10 }}>
+                                {ttype.toUpperCase()}
                               </span>
                             </div>
                             <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
@@ -938,7 +958,7 @@ export function App() {
                                 ? tun.interface_name
                                 : tun.hostname && tun.hostname !== tun.name
                                 ? tun.hostname
-                                : tunnelViewMode === "easytier"
+                                : ttype === "easytier"
                                 ? `RPC:${tun.rpc_port || 15888}`
                                 : "L2TPv3"}
                             </div>
@@ -965,7 +985,7 @@ export function App() {
                         <div>
                           <div style={{ color: "var(--ink-muted)" }}>Transport</div>
                           <div className="mono">
-                            {tunnelViewMode === "easytier"
+                            {ttype === "easytier"
                               ? `${String(tun.protocol || "tcp").toUpperCase()}:${tun.port}`
                               : tun.encap_type === "udp"
                               ? `UDP:${tun.udp_port}`
@@ -974,7 +994,7 @@ export function App() {
                         </div>
                       </div>
 
-                      {tunnelViewMode === "easytier" && (tun.backup_peers?.length > 0 || tun.external_node) && (
+                      {ttype === "easytier" && (tun.backup_peers?.length > 0 || tun.external_node) && (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                           {tun.backup_peers?.length > 0 && (
                             <span className="pill pill-neutral mono">
@@ -986,27 +1006,44 @@ export function App() {
                       )}
 
                       {Array.isArray(tun.peers) && tun.peers.length > 0 && (
-                        <div className="table-wrap">
-                          <table>
-                            <thead>
-                              <tr>
-                                <th>Peer IP</th>
-                                <th>Cost</th>
-                                <th className="num-col">Latency</th>
-                                <th className="num-col">Loss</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {tun.peers.map((p: any, idx: number) => (
-                                <tr key={idx}>
-                                  <td><span className="mono">{p.ipv4}</span></td>
-                                  <td><span className="mono">{p.cost}</span></td>
-                                  <td className="num-col"><span className="num">{p.latency || "-"}</span></td>
-                                  <td className="num-col"><span className="num">{p.loss || "-"}</span></td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
+                        <div className="accordion-card">
+                          <button
+                            type="button"
+                            className="accordion-trigger"
+                            aria-expanded={peersOpen}
+                            onClick={() =>
+                              setCollapsedPeers((prev) => ({ ...prev, [tun.name]: !prev[tun.name] }))
+                            }
+                          >
+                            <span>{t.peerStats} ({tun.peers.length})</span>
+                            <ChevronDown size={14} className={`accordion-chevron ${peersOpen ? "open" : ""}`} />
+                          </button>
+                          <div className={`collapse-panel ${peersOpen ? "open" : ""}`}>
+                            <div className="collapse-inner">
+                              <div className="table-wrap" style={{ paddingTop: 6 }}>
+                                <table>
+                                  <thead>
+                                    <tr>
+                                      <th>Peer IP</th>
+                                      <th>Cost</th>
+                                      <th className="num-col">Latency</th>
+                                      <th className="num-col">Loss</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {tun.peers.map((p: any, idx: number) => (
+                                      <tr key={idx}>
+                                        <td><span className="mono">{p.ipv4}</span></td>
+                                        <td><span className="mono">{p.cost}</span></td>
+                                        <td className="num-col"><span className="num">{p.latency || "-"}</span></td>
+                                        <td className="num-col"><span className="num">{p.loss || "-"}</span></td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          </div>
                         </div>
                       )}
 
@@ -1016,28 +1053,29 @@ export function App() {
                           className="btn btn-sm"
                           onClick={() => {
                             setEditTunnelObj(tun);
-                            setTunnelModalMode(tunnelViewMode);
+                            setTunnelModalMode(ttype);
                             setTunnelModalOpen(true);
                           }}
                         >
                           <Pencil size={13} />
                           <span>{t.edit}</span>
                         </button>
-                        <button type="button" className="btn btn-sm" onClick={() => handleRestartTunnel(tun.name, tunnelViewMode)}>
+                        <button type="button" className="btn btn-sm" onClick={() => handleRestartTunnel(tun.name, ttype)}>
                           <RefreshCw size={13} />
                           <span>{t.restart}</span>
                         </button>
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"
-                          onClick={() => setDeleteTarget({ name: tun.name, mode: tunnelViewMode })}
+                          onClick={() => setDeleteTarget({ name: tun.name, mode: ttype })}
                         >
                           <Trash2 size={13} />
                           <span>{t.delete}</span>
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -1092,15 +1130,8 @@ export function App() {
                       <button
                         key={eng.id}
                         type="button"
-                        className="glass-card"
+                        className={`glass-card engine-card ${active ? "active" : ""}`}
                         onClick={() => handleSwitchForwardMode(eng.id)}
-                        style={{
-                          textAlign: "start",
-                          cursor: "pointer",
-                          padding: 14,
-                          borderColor: active ? "var(--accent-bright)" : "var(--glass-border)",
-                          background: active ? "rgba(147, 51, 234, 0.22)" : "rgba(20, 16, 34, 0.45)",
-                        }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                           <span style={{ fontWeight: 700, color: "var(--ink-primary)" }}>{eng.title}</span>
@@ -1125,7 +1156,7 @@ export function App() {
                     >
                       {(overview?.tunnels || []).map((tun) => (
                         <option key={tun.name} value={tun.name}>
-                          {tun.name} ({tun.remote_ip})
+                          {tun.name} [{(tun.type || "l2tpv3").toUpperCase()}] ({tun.remote_ip})
                         </option>
                       ))}
                     </select>
@@ -1520,6 +1551,7 @@ export function App() {
               </div>
             </>
           )}
+          </div>
         </main>
       </div>
 
