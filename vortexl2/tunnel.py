@@ -68,6 +68,14 @@ class TunnelManager:
         """Get the interface name for this tunnel."""
         return self.config.interface_name
 
+    def load_kernel_modules(self) -> Tuple[bool, str]:
+        """Load required L2TP kernel modules."""
+        for module in ("l2tp_core", "l2tp_netlink", "l2tp_eth"):
+            result = run_command(["modprobe", module])
+            if not result.success:
+                return False, f"Failed to load module {module}: {result.stderr}"
+        return True, "L2TP kernel modules loaded"
+
     def install_prerequisites(self) -> Tuple[bool, str]:
         """Install required packages and load kernel modules."""
         steps = []

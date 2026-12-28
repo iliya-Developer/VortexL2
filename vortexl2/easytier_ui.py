@@ -9,11 +9,21 @@ from typing import Optional
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich import box
 
-from .easytier_manager import EasyTierConfig, EasyTierManager, EasyTierConfigManager
-
+from .easytier_manager import (
+    EasyTierConfig,
+    EasyTierConfigManager,
+    EasyTierManager,
+    VALID_EASYTIER_PROTOCOLS,
+)
+from .network_check import (
+    check_subnet_conflict,
+    format_bytes,
+    get_interface_traffic,
+    suggest_free_subnets,
+)
 
 console = Console()
 
@@ -43,18 +53,38 @@ def _prompt_ip(label: str, default: Optional[str] = None, required: bool = True)
         console.print(f"[red]Invalid IP address: {val}[/]")
 
 
+def _prompt_easytier_protocol(default: str = "tcp") -> str:
+    console.print("\n[bold cyan]Select EasyTier Transport Protocol:[/]")
+    console.print("  [1] tcp  - Standard TCP (default)")
+    console.print("  [2] udp  - UDP transport")
+    console.print("  [3] ws   - WebSocket")
+    console.print("  [4] wss  - WebSocket Secure")
+    console.print("  [5] wg   - WireGuard transport")
+    mapping = {"1": "tcp", "2": "udp", "3": "ws", "4": "wss", "5": "wg"}
+    rev = {v: k for k, v in mapping.items()}
+    choice = Prompt.ask(
+        "[bold cyan]Protocol[/]",
+        choices=["1", "2", "3", "4", "5"],
+        default=rev.get(default, "1"),
+    )
+    return mapping[choice]
+
+
 def show_easytier_main_menu() -> str:
     """Display EasyTier main menu."""
     menu_items = [
         ("1", "TCP Optimization"),
         ("2", "Create EasyTier Tunnel"),
-        ("3", "Delete Tunnel"),
-        ("4", "List Tunnels"),
-        ("5", "Restart Tunnel"),
-        ("6", "Port Forwards"),
-        ("7", "Tunnel Auto-Restart"),
-        ("8", "View Logs"),
-        ("9", "DNS Manager"),
+        ("3", "Edit Tunnel"),
+        ("4", "Delete Tunnel"),
+        ("5", "List Tunnels"),
+        ("6", "Restart Tunnel"),
+        ("7", "Port Forwards (TCP/UDP)"),
+        ("8", "Tunnel Auto-Restart (Cron)"),
+        ("9", "Health & Watchdog"),
+        ("10", "DNS Manager"),
+        ("11", "Switch Mode (L2TPv3 ↔ EasyTier)"),
+        ("12", "View Logs"),
         ("0", "Exit"),
     ]
 
@@ -71,7 +101,7 @@ def show_easytier_main_menu() -> str:
 
 
 def show_easytier_tunnel_list(manager: EasyTierConfigManager):
-    """Display list of EasyTier tunnels with peer info."""
+    """Display list of EasyTier tunnels with traffic and peer info."""
     tunnels = manager.get_all_tunnels()
 
     if not tunnels:
@@ -84,13 +114,18 @@ def show_easytier_tunnel_list(manager: EasyTierConfigManager):
     table.add_column("Interface", style="yellow")
     table.add_column("Local IP", style="green")
     table.add_column("Peer IP", style="cyan")
-    table.add_column("Port", style="white")
+    table.add_column("Proto/Port", style="white")
+    table.add_column("Enc", style="white")
+    table.add_column("Traffic (RX/TX)", style="blue")
     table.add_column("Status", style="white")
 
     for i, config in enumerate(tunnels, 1):
         mgr = EasyTierManager(config)
         is_running, status = mgr.get_status()
         status_display = f"[green]{status}[/]" if is_running else f"[red]{status}[/]"
+        enc_label = "[yellow]OFF[/]" if config.disable_encryption else "[green]ON[/]"
+        rx, tx = get_interface_traffic(config.interface_name)
+        traffic_str = f"{format_bytes(rx)} / {format_bytes(tx)}" if (rx or tx) else "-"
 
         table.add_row(
             str(i),
@@ -98,7 +133,9 @@ def show_easytier_tunnel_list(manager: EasyTierConfigManager):
             config.interface_name,
             config.local_ip or "-",
             config.peer_ip or "-",
-            str(config.port),
+            f"{config.protocol.upper()}:{config.port}",
+            enc_label,
+            traffic_str,
             status_display,
         )
 
@@ -173,6 +210,15 @@ def prompt_easytier_side() -> Optional[str]:
     return None
 
 
+def _warn_if_route_conflict(ip_str: str, exclude_iface: Optional[str] = None) -> None:
+    conflict = check_subnet_conflict(ip_str, exclude_ifaces={exclude_iface} if exclude_iface else None)
+    if conflict:
+        console.print(f"[yellow]⚠ Route warning: {conflict}[/]")
+        suggestions = suggest_free_subnets(count=3, prefix=24)
+        if suggestions:
+            console.print(f"[dim]Suggested free subnets: {', '.join(suggestions)}[/]")
+
+
 def prompt_easytier_config(config: EasyTierConfig, side: str) -> bool:
     """Prompt for EasyTier tunnel configuration using unique defaults from config."""
     console.print(f"\n[bold white]Configure EasyTier Tunnel: {config.name}[/]")
@@ -195,6 +241,7 @@ def prompt_easytier_config(config: EasyTierConfig, side: str) -> bool:
     local_ip = _prompt_ip("[bold yellow]Tunnel Interface IP[/]", default=default_ip, required=True)
     if not local_ip:
         return False
+    _warn_if_route_conflict(local_ip, exclude_iface=config.interface_name)
     config._config["local_ip"] = local_ip
 
     if side == "IRAN":
@@ -208,6 +255,9 @@ def prompt_easytier_config(config: EasyTierConfig, side: str) -> bool:
     if not peer_ip:
         return False
     config._config["peer_ip"] = peer_ip
+
+    proto = _prompt_easytier_protocol(default=config.protocol)
+    config._config["protocol"] = proto
 
     console.print("\n[dim]Port for EasyTier mesh (same on both sides)[/]")
     while True:
@@ -229,6 +279,18 @@ def prompt_easytier_config(config: EasyTierConfig, side: str) -> bool:
     hostname = Prompt.ask("[bold yellow]Hostname[/]", default=default_hostname)
     config._config["hostname"] = hostname
 
+    disable_enc = Confirm.ask(
+        "[bold yellow]Disable EasyTier encryption?[/] (faster if inner traffic is already TLS; must match peer)",
+        default=config.disable_encryption,
+    )
+    config._config["disable_encryption"] = disable_enc
+
+    latency_first = Confirm.ask(
+        "[bold yellow]Enable latency-first routing?[/]",
+        default=config.latency_first,
+    )
+    config._config["latency_first"] = latency_first
+
     if side == "IRAN":
         console.print("\n[dim]IP to forward ports to (usually the Kharej tunnel IP)[/]")
         remote_forward = _prompt_ip("[bold yellow]Remote Forward IP[/]", default=default_remote_fwd, required=True)
@@ -239,6 +301,77 @@ def prompt_easytier_config(config: EasyTierConfig, side: str) -> bool:
         config._config["remote_forward_ip"] = default_remote_fwd
 
     console.print("\n[green]✓ Configuration complete![/]")
+    return True
+
+
+def prompt_edit_easytier_config(config: EasyTierConfig) -> bool:
+    """Edit an existing EasyTier tunnel configuration keeping current values as defaults."""
+    console.print(f"\n[bold white]Edit EasyTier Tunnel: {config.name}[/]")
+    console.print("[dim]Press Enter to keep current value.[/]\n")
+
+    local_ip = _prompt_ip("[bold yellow]Tunnel Interface IP[/]", default=config.local_ip, required=True)
+    if not local_ip:
+        return False
+    _warn_if_route_conflict(local_ip, exclude_iface=config.interface_name)
+
+    peer_ip = _prompt_ip("[bold cyan]Peer Public IP[/]", default=config.peer_ip, required=True)
+    if not peer_ip:
+        return False
+
+    proto = _prompt_easytier_protocol(default=config.protocol)
+
+    while True:
+        port_str = Prompt.ask("[bold yellow]Port[/]", default=str(config.port))
+        try:
+            port = int(port_str)
+            if 1 <= port <= 65535:
+                break
+            console.print("[red]Port must be between 1 and 65535[/]")
+        except ValueError:
+            console.print("[red]Invalid port number[/]")
+
+    secret = Prompt.ask("[bold yellow]Network Secret[/]", default=config.network_secret)
+    hostname = Prompt.ask("[bold yellow]Hostname[/]", default=config.hostname)
+    disable_enc = Confirm.ask("[bold yellow]Disable EasyTier encryption?[/]", default=config.disable_encryption)
+    latency_first = Confirm.ask("[bold yellow]Enable latency-first routing?[/]", default=config.latency_first)
+
+    mtu_default = str(config.mtu) if config.mtu is not None else ""
+    mtu_val: Optional[int] = config.mtu
+    while True:
+        mtu_raw = Prompt.ask("[bold yellow]Custom MTU (576-9000, blank for auto)[/]", default=mtu_default)
+        if not mtu_raw.strip():
+            mtu_val = None
+            break
+        try:
+            parsed_mtu = int(mtu_raw.strip())
+            if 576 <= parsed_mtu <= 9000:
+                mtu_val = parsed_mtu
+                break
+            console.print("[red]MTU must be between 576 and 9000[/]")
+        except ValueError:
+            console.print("[red]Invalid MTU[/]")
+
+    remote_fwd = _prompt_ip(
+        "[bold yellow]Remote Forward IP[/]",
+        default=config.remote_forward_ip or "10.155.155.2",
+        required=True,
+    )
+    if not remote_fwd:
+        return False
+
+    config._config["local_ip"] = local_ip
+    config._config["peer_ip"] = peer_ip
+    config._config["protocol"] = proto
+    config._config["port"] = port
+    config._config["network_secret"] = secret
+    config._config["hostname"] = hostname
+    config._config["disable_encryption"] = disable_enc
+    config._config["latency_first"] = latency_first
+    config._config["mtu"] = mtu_val
+    config._config["remote_forward_ip"] = remote_fwd
+    config.save()
+
+    console.print("\n[green]✓ Configuration updated![/]")
     return True
 
 

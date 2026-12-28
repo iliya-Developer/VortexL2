@@ -7,6 +7,7 @@ Main entry point and CLI handler.
 
 import argparse
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -50,14 +51,20 @@ def restart_forward_daemon():
     subprocess.run(["systemctl", "restart", "vortexl2-forward-daemon"], capture_output=True)
 
 
-def _switch_forward_mode(current_mode: str, new_mode: str) -> None:
-    """Stop previous forwarder cleanly and switch global forward_mode."""
-    if current_mode == "haproxy":
+def _stop_forward_engine(mode: str) -> None:
+    if mode == "haproxy":
         subprocess.run(["systemctl", "stop", "haproxy"], capture_output=True)
-    elif current_mode == "socat":
+    elif mode == "socat":
         from vortexl2.socat_manager import stop_all_socat
         stop_all_socat()
+    elif mode == "nftables":
+        from vortexl2.nft_manager import stop_all_nftables
+        stop_all_nftables()
 
+
+def _switch_forward_mode(current_mode: str, new_mode: str) -> None:
+    """Stop previous forwarder cleanly and switch global forward_mode."""
+    _stop_forward_engine(current_mode)
     set_forward_mode(new_mode)
     ui.show_success(f"Forward mode changed to: {new_mode.upper()}")
 
@@ -65,9 +72,9 @@ def _switch_forward_mode(current_mode: str, new_mode: str) -> None:
         if ui.Confirm.ask("Start port forwarding now?", default=True):
             restart_forward_daemon()
     else:
-        subprocess.run(["systemctl", "stop", "haproxy"], capture_output=True)
-        from vortexl2.socat_manager import stop_all_socat
-        stop_all_socat()
+        _stop_forward_engine("haproxy")
+        _stop_forward_engine("socat")
+        _stop_forward_engine("nftables")
 
 
 def _handle_auto_restart_cron_menu():
@@ -123,9 +130,10 @@ def _run_forwards_loop(config, title_prefix: str = "tunnel"):
             if current_mode == "none" or not forward:
                 ui.show_error("Please select a port forward mode first! (Option 6)")
             else:
+                proto = ui.prompt_port_protocol(current_mode)
                 ports = ui.prompt_ports()
                 if ports:
-                    success, msg = forward.add_multiple_forwards(ports)
+                    success, msg = forward.add_multiple_forwards(ports, protocol=proto)
                     ui.show_output(msg, "Add Forwards")
                     if success:
                         ui.show_success("Forwards updated.")
@@ -159,12 +167,173 @@ def _run_forwards_loop(config, title_prefix: str = "tunnel"):
             ui.wait_for_enter()
         elif choice == "6":
             mode_choice = ui.show_forward_mode_menu(current_mode)
-            new_mode = {"1": "none", "2": "haproxy", "3": "socat"}.get(mode_choice)
+            new_mode = {"1": "none", "2": "haproxy", "3": "socat", "4": "nftables"}.get(mode_choice)
             if new_mode and new_mode != current_mode:
                 _switch_forward_mode(current_mode, new_mode)
             ui.wait_for_enter()
         elif choice == "7":
             _handle_auto_restart_cron_menu()
+            ui.wait_for_enter()
+
+
+# ============================================
+# SHARED HEALTH, WATCHDOG & MODE SWITCH
+# ============================================
+
+def _ensure_easytier_binaries() -> bool:
+    """Ensure easytier-core and easytier-cli are installed in /usr/local/bin."""
+    core_dst = Path("/usr/local/bin/easytier-core")
+    cli_dst = Path("/usr/local/bin/easytier-cli")
+    if core_dst.exists() and cli_dst.exists():
+        return True
+
+    import platform
+    arch_map = {
+        "x86_64": "linux-x86_64",
+        "amd64": "linux-x86_64",
+        "aarch64": "linux-aarch64",
+        "arm64": "linux-aarch64",
+        "armv7l": "linux-armv7",
+        "armhf": "linux-armv7",
+    }
+    et_arch = arch_map.get(platform.machine().lower())
+    if not et_arch:
+        return False
+
+    repo_root = Path(__file__).resolve().parent.parent
+    src_dir = repo_root / "core" / "easytier" / et_arch
+    if not (src_dir / "easytier-core").exists():
+        return False
+
+    shutil.copy2(src_dir / "easytier-core", core_dst)
+    shutil.copy2(src_dir / "easytier-cli", cli_dst)
+    os.chmod(core_dst, 0o755)
+    os.chmod(cli_dst, 0o755)
+    return True
+
+
+def handle_switch_tunnel_mode() -> bool:
+    """Switch between L2TPv3 and EasyTier modes cleanly. Returns True if switched."""
+    ui.show_banner()
+    current = get_tunnel_mode()
+    target = "easytier" if current == "l2tpv3" else "l2tpv3"
+
+    ui.console.print(f"[bold]Current Tunnel Mode:[/] [cyan]{current.upper()}[/]")
+    ui.console.print(f"[bold]Target Tunnel Mode:[/]  [green]{target.upper()}[/]\n")
+    ui.console.print("[dim]Active tunnels of the current mode will be stopped before switching.[/]\n")
+
+    if not ui.confirm(f"Switch tunnel mode from {current.upper()} to {target.upper()}?", default=False):
+        return False
+
+    if target == "easytier":
+        if not _ensure_easytier_binaries():
+            ui.show_error("EasyTier binaries not found for this architecture.")
+            ui.wait_for_enter()
+            return False
+        for cfg in ConfigManager().get_all_tunnels():
+            TunnelManager(cfg).full_teardown()
+        subprocess.run(["systemctl", "stop", "vortexl2-tunnel.service"], capture_output=True)
+        subprocess.run(["systemctl", "disable", "vortexl2-tunnel.service"], capture_output=True)
+    else:
+        from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
+        for cfg in EasyTierConfigManager().get_all_tunnels():
+            EasyTierManager(cfg).stop_tunnel()
+        repo_root = Path(__file__).resolve().parent.parent
+        svc_src = repo_root / "systemd" / "vortexl2-tunnel.service"
+        if svc_src.exists():
+            shutil.copy2(svc_src, "/etc/systemd/system/vortexl2-tunnel.service")
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+            subprocess.run(["systemctl", "enable", "vortexl2-tunnel.service"], capture_output=True)
+        TunnelManager(TunnelConfig("temp", auto_save=False)).load_kernel_modules()
+
+    GlobalConfig().tunnel_mode = target
+    restart_forward_daemon()
+    ui.show_success(f"Switched tunnel mode to {target.upper()}!")
+    ui.wait_for_enter()
+    return True
+
+
+def handle_health_watchdog_menu():
+    """Manage vortexl2-watchdog.service and view live health/traffic report."""
+    from vortexl2.health_monitor import HealthMonitor
+    from vortexl2.network_check import format_bytes, probe_tunnel_connectivity
+
+    while True:
+        ui.show_banner()
+        res = subprocess.run(["systemctl", "is-active", "vortexl2-watchdog.service"], capture_output=True, text=True)
+        wd_active = res.returncode == 0 and res.stdout.strip() == "active"
+        wd_label = "[green]Running[/]" if wd_active else "[red]Stopped[/]"
+
+        ui.console.print(f"[bold]Watchdog Service:[/] {wd_label}\n")
+        ui.console.print("  [bold cyan][1][/] Live Health & Traffic Report")
+        ui.console.print("  [bold cyan][2][/] Enable & Start Watchdog")
+        ui.console.print("  [bold cyan][3][/] Disable & Stop Watchdog")
+        ui.console.print("  [bold cyan][4][/] View Watchdog Logs")
+        ui.console.print("  [bold cyan][0][/] Back")
+
+        choice = ui.Prompt.ask("\n[bold cyan]Select option[/]", default="0")
+        if choice == "0":
+            break
+        elif choice == "1":
+            mode = get_tunnel_mode()
+            hm = HealthMonitor()
+            lines = [f"Mode: {mode.upper()} | Forward: {get_forward_mode().upper()}\n"]
+
+            if mode == "easytier":
+                from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
+                tunnels = EasyTierConfigManager().get_all_tunnels()
+                for t in tunnels:
+                    _, st = EasyTierManager(t).get_status()
+                    probe = probe_tunnel_connectivity(t.remote_forward_ip, t.interface_name)
+                    lat = f"{probe['latency_ms']:.1f}ms" if probe["latency_ms"] is not None else "N/A"
+                    lines.append(
+                        f"• {t.name} ({t.interface_name}): {st} | Ping: {lat} | "
+                        f"RX {format_bytes(probe['rx_bytes'])} / TX {format_bytes(probe['tx_bytes'])}"
+                    )
+            else:
+                tunnels = ConfigManager().get_all_tunnels()
+                for t in tunnels:
+                    st = hm.get_tunnel_status(t.name, t.tunnel_id, t.interface_name, t.session_id)
+                    probe = probe_tunnel_connectivity(t.remote_forward_ip, t.interface_name)
+                    lat = f"{probe['latency_ms']:.1f}ms" if probe["latency_ms"] is not None else "N/A"
+                    lines.append(
+                        f"• {t.name} ({t.interface_name}): {st.message} | Ping: {lat} | "
+                        f"RX {format_bytes(probe['rx_bytes'])} / TX {format_bytes(probe['tx_bytes'])}"
+                    )
+
+            if not tunnels:
+                lines.append("No tunnels configured.")
+
+            if get_forward_mode() != "none":
+                lines.append("\nForwarded Ports:")
+                for t in tunnels:
+                    for p in t.forwarded_ports:
+                        proto = t.get_port_protocol(p) if hasattr(t, "get_port_protocol") else "tcp"
+                        listening = hm.check_port_listening(p) if proto != "udp" else True
+                        lines.append(f"  - {t.name}:{p} ({proto.upper()}): {'LISTENING' if listening else 'DOWN'}")
+
+            ui.show_output("\n".join(lines), "Live Health & Traffic Report")
+            ui.wait_for_enter()
+        elif choice == "2":
+            repo_root = Path(__file__).resolve().parent.parent
+            wd_src = repo_root / "systemd" / "vortexl2-watchdog.service"
+            if wd_src.exists() and not Path("/etc/systemd/system/vortexl2-watchdog.service").exists():
+                shutil.copy2(wd_src, "/etc/systemd/system/vortexl2-watchdog.service")
+                subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+            subprocess.run(["systemctl", "enable", "--now", "vortexl2-watchdog.service"], capture_output=True)
+            ui.show_success("Watchdog enabled and started.")
+            ui.wait_for_enter()
+        elif choice == "3":
+            subprocess.run(["systemctl", "disable", "--now", "vortexl2-watchdog.service"], capture_output=True)
+            ui.show_success("Watchdog stopped and disabled.")
+            ui.wait_for_enter()
+        elif choice == "4":
+            logs = subprocess.run(
+                ["journalctl", "-u", "vortexl2-watchdog.service", "-n", "30", "--no-pager"],
+                capture_output=True,
+                text=True,
+            )
+            ui.show_output(logs.stdout or logs.stderr or "No logs available", "Watchdog Logs")
             ui.wait_for_enter()
 
 
@@ -299,6 +468,40 @@ def handle_create_tunnel(manager: ConfigManager):
     ui.wait_for_enter()
 
 
+def handle_edit_tunnel(manager: ConfigManager):
+    """Edit an existing L2TPv3 tunnel and re-apply it."""
+    ui.show_banner()
+    ui.show_tunnel_list(manager)
+
+    selected = ui.prompt_select_tunnel(manager)
+    if not selected:
+        return
+
+    config = manager.get_tunnel(selected)
+    if not config:
+        return
+
+    if not ui.prompt_edit_tunnel_config(config, manager):
+        ui.show_error("Edit cancelled.")
+        ui.wait_for_enter()
+        return
+
+    ui.show_info(f"Re-applying tunnel '{selected}'...")
+    tunnel = TunnelManager(config)
+    tunnel.full_teardown()
+    success, msg = tunnel.full_setup()
+    ui.show_output(msg, "Tunnel Re-apply")
+
+    if success:
+        if get_forward_mode() != "none" and config.forwarded_ports:
+            restart_forward_daemon()
+        ui.show_success(f"Tunnel '{selected}' updated and restarted!")
+    else:
+        ui.show_error("Failed to restart tunnel with updated settings.")
+
+    ui.wait_for_enter()
+
+
 def handle_delete_tunnel(manager: ConfigManager):
     """Handle L2TPv3 tunnel deletion."""
     ui.show_banner()
@@ -424,6 +627,45 @@ def handle_easytier_create_tunnel():
     else:
         tunnel_mgr.full_teardown()
         ui.show_error("Tunnel creation failed. Rolled back service; config not saved.")
+
+    ui.wait_for_enter()
+
+
+def handle_easytier_edit_tunnel():
+    """Edit an existing EasyTier tunnel and restart it."""
+    from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
+    from vortexl2.easytier_ui import (
+        show_easytier_tunnel_list,
+        prompt_select_easytier_tunnel,
+        prompt_edit_easytier_config,
+    )
+
+    ui.show_banner()
+    manager = EasyTierConfigManager()
+    show_easytier_tunnel_list(manager)
+
+    selected = prompt_select_easytier_tunnel(manager)
+    if not selected:
+        return
+
+    config = manager.get_tunnel(selected)
+    if not config:
+        return
+
+    if not prompt_edit_easytier_config(config):
+        ui.show_error("Edit cancelled.")
+        ui.wait_for_enter()
+        return
+
+    tunnel_mgr = EasyTierManager(config)
+    ui.show_info(f"Restarting EasyTier tunnel '{selected}'...")
+    success, msg = tunnel_mgr.restart_tunnel()
+    if success:
+        if get_forward_mode() != "none" and config.forwarded_ports:
+            restart_forward_daemon()
+        ui.show_success(msg)
+    else:
+        ui.show_error(msg)
 
     ui.wait_for_enter()
 
@@ -614,19 +856,22 @@ def handle_dns_menu():
 # ============================================
 
 def main_menu():
-    """Main interactive menu loop."""
+    """Main interactive menu loop (supports live mode switching)."""
     check_root()
     signal.signal(signal.SIGINT, signal_handler)
     ui.clear_screen()
 
-    if get_tunnel_mode() == "easytier":
-        main_menu_easytier()
-    else:
-        main_menu_l2tpv3()
+    while True:
+        if get_tunnel_mode() == "easytier":
+            switched = main_menu_easytier()
+        else:
+            switched = main_menu_l2tpv3()
+        if not switched:
+            break
 
 
-def main_menu_l2tpv3():
-    """L2TPv3 main menu loop."""
+def main_menu_l2tpv3() -> bool:
+    """L2TPv3 main menu loop. Returns True if user switched tunnel mode."""
     manager = ConfigManager()
 
     while True:
@@ -636,18 +881,27 @@ def main_menu_l2tpv3():
         try:
             if choice == "0":
                 ui.console.print("\n[bold green]Goodbye![/]\n")
-                break
+                return False
             elif choice == "1":
                 handle_prerequisites()
             elif choice == "2":
                 handle_create_tunnel(manager)
             elif choice == "3":
-                handle_delete_tunnel(manager)
+                handle_edit_tunnel(manager)
             elif choice == "4":
-                handle_list_tunnels(manager)
+                handle_delete_tunnel(manager)
             elif choice == "5":
-                handle_forwards_menu(manager)
+                handle_list_tunnels(manager)
             elif choice == "6":
+                handle_forwards_menu(manager)
+            elif choice == "7":
+                handle_health_watchdog_menu()
+            elif choice == "8":
+                handle_dns_menu()
+            elif choice == "9":
+                if handle_switch_tunnel_mode():
+                    return True
+            elif choice == "10":
                 handle_logs(manager)
             else:
                 ui.show_warning("Invalid option")
@@ -659,8 +913,8 @@ def main_menu_l2tpv3():
             ui.wait_for_enter()
 
 
-def main_menu_easytier():
-    """EasyTier main menu loop."""
+def main_menu_easytier() -> bool:
+    """EasyTier main menu loop. Returns True if user switched tunnel mode."""
     from vortexl2.easytier_ui import show_easytier_main_menu
 
     while True:
@@ -670,25 +924,32 @@ def main_menu_easytier():
         try:
             if choice == "0":
                 ui.console.print("\n[bold green]Goodbye![/]\n")
-                break
+                return False
             elif choice == "1":
                 handle_prerequisites()
             elif choice == "2":
                 handle_easytier_create_tunnel()
             elif choice == "3":
-                handle_easytier_delete_tunnel()
+                handle_easytier_edit_tunnel()
             elif choice == "4":
-                handle_easytier_list_tunnels()
+                handle_easytier_delete_tunnel()
             elif choice == "5":
-                handle_easytier_restart_tunnel()
+                handle_easytier_list_tunnels()
             elif choice == "6":
-                handle_easytier_forwards_menu()
+                handle_easytier_restart_tunnel()
             elif choice == "7":
-                handle_easytier_cron_menu()
+                handle_easytier_forwards_menu()
             elif choice == "8":
-                handle_logs(ConfigManager())
+                handle_easytier_cron_menu()
             elif choice == "9":
+                handle_health_watchdog_menu()
+            elif choice == "10":
                 handle_dns_menu()
+            elif choice == "11":
+                if handle_switch_tunnel_mode():
+                    return True
+            elif choice == "12":
+                handle_logs(ConfigManager())
             else:
                 ui.show_warning("Invalid option")
                 ui.wait_for_enter()

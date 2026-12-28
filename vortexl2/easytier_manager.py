@@ -11,7 +11,7 @@ import os
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Optional, Tuple, Dict, Any, List
+from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from .config import CONFIG_DIR, TUNNELS_DIR, validate_tunnel_name
@@ -20,18 +20,20 @@ logger = logging.getLogger(__name__)
 
 EASYTIER_BIN = Path("/usr/local/bin/easytier-core")
 EASYTIER_CLI = Path("/usr/local/bin/easytier-cli")
+VALID_EASYTIER_PROTOCOLS = ("tcp", "udp", "ws", "wss", "wg")
 
 
-def _format_peer_url(peer_ip: str, port: int) -> str:
+def _format_peer_url(peer_ip: str, port: int, protocol: str = "tcp") -> str:
     """Format EasyTier peer URL safely for both IPv4 and IPv6."""
+    proto = protocol if protocol in VALID_EASYTIER_PROTOCOLS else "tcp"
     ip_str = peer_ip.strip()
     try:
         addr = ipaddress.ip_address(ip_str)
         if addr.version == 6:
-            return f"tcp://[{addr.compressed}]:{port}"
-        return f"tcp://{addr.compressed}:{port}"
+            return f"{proto}://[{addr.compressed}]:{port}"
+        return f"{proto}://{addr.compressed}:{port}"
     except ValueError:
-        return f"tcp://{ip_str}:{port}"
+        return f"{proto}://{ip_str}:{port}"
 
 
 class EasyTierConfig:
@@ -44,14 +46,19 @@ class EasyTierConfig:
         "peer_ip": None,
         "port": 2070,
         "rpc_port": 15888,
+        "protocol": "tcp",
+        "disable_encryption": False,
+        "latency_first": False,
+        "mtu": None,
         "network_secret": "vortexl2",
         "interface_name": "tun1",
         "hostname": "node1",
         "forwarded_ports": [],
+        "port_protocols": {},
         "remote_forward_ip": None,
     }
 
-    def __init__(self, name: str, config_data: Dict[str, Any] = None, auto_save: bool = True):
+    def __init__(self, name: str, config_data: Optional[Dict[str, Any]] = None, auto_save: bool = True):
         validate_tunnel_name(name)
         self._name = name
         self._config: Dict[str, Any] = {}
@@ -145,6 +152,49 @@ class EasyTierConfig:
         self._save()
 
     @property
+    def protocol(self) -> str:
+        proto = str(self._config.get("protocol", "tcp")).lower()
+        return proto if proto in VALID_EASYTIER_PROTOCOLS else "tcp"
+
+    @protocol.setter
+    def protocol(self, value: str) -> None:
+        val = str(value).lower()
+        if val not in VALID_EASYTIER_PROTOCOLS:
+            raise ValueError(f"Protocol must be one of {VALID_EASYTIER_PROTOCOLS}")
+        self._config["protocol"] = val
+        self._save()
+
+    @property
+    def disable_encryption(self) -> bool:
+        return bool(self._config.get("disable_encryption", False))
+
+    @disable_encryption.setter
+    def disable_encryption(self, value: bool) -> None:
+        self._config["disable_encryption"] = bool(value)
+        self._save()
+
+    @property
+    def latency_first(self) -> bool:
+        return bool(self._config.get("latency_first", False))
+
+    @latency_first.setter
+    def latency_first(self, value: bool) -> None:
+        self._config["latency_first"] = bool(value)
+        self._save()
+
+    @property
+    def mtu(self) -> Optional[int]:
+        val = self._config.get("mtu")
+        return int(val) if val is not None else None
+
+    @mtu.setter
+    def mtu(self, value: Optional[int]) -> None:
+        if value is not None and not (576 <= int(value) <= 9000):
+            raise ValueError("MTU must be between 576 and 9000")
+        self._config["mtu"] = int(value) if value is not None else None
+        self._save()
+
+    @property
     def network_secret(self) -> str:
         return self._config.get("network_secret", "vortexl2")
 
@@ -181,6 +231,27 @@ class EasyTierConfig:
         self._save()
 
     @property
+    def port_protocols(self) -> Dict[int, str]:
+        raw = self._config.get("port_protocols") or {}
+        return {int(k): str(v) for k, v in raw.items()}
+
+    @port_protocols.setter
+    def port_protocols(self, value: Dict[int, str]) -> None:
+        self._config["port_protocols"] = {int(k): str(v) for k, v in value.items()}
+        self._save()
+
+    def get_port_protocol(self, port: int) -> str:
+        proto = self.port_protocols.get(int(port), "tcp")
+        return proto if proto in ("tcp", "udp", "both") else "tcp"
+
+    def set_port_protocol(self, port: int, protocol: str) -> None:
+        if protocol not in ("tcp", "udp", "both"):
+            raise ValueError(f"Invalid protocol: {protocol}")
+        protos = self.port_protocols
+        protos[int(port)] = protocol
+        self.port_protocols = protos
+
+    @property
     def remote_forward_ip(self) -> Optional[str]:
         return self._config.get("remote_forward_ip")
 
@@ -189,19 +260,26 @@ class EasyTierConfig:
         self._config["remote_forward_ip"] = value
         self._save()
 
-    def add_port(self, port: int) -> None:
+    def add_port(self, port: int, protocol: str = "tcp") -> None:
         if not (1 <= int(port) <= 65535):
             raise ValueError(f"Invalid port: {port}")
+        if protocol not in ("tcp", "udp", "both"):
+            raise ValueError(f"Invalid protocol: {protocol}")
         ports = self.forwarded_ports
         if port not in ports:
             ports.append(port)
             self.forwarded_ports = ports
+        self.set_port_protocol(port, protocol)
 
     def remove_port(self, port: int) -> None:
         ports = self.forwarded_ports
         if port in ports:
             ports.remove(port)
             self.forwarded_ports = ports
+        protos = self.port_protocols
+        if int(port) in protos:
+            del protos[int(port)]
+            self.port_protocols = protos
 
     def is_configured(self) -> bool:
         return bool(self.peer_ip)
@@ -211,11 +289,12 @@ class EasyTierConfig:
 
     def get_command_args(self) -> List[str]:
         """Generate command line arguments for easytier-core."""
-        listener = f"tcp://0.0.0.0:{self.port}"
+        proto = self.protocol
+        listener = f"{proto}://0.0.0.0:{self.port}"
         if self.peer_ip:
             try:
                 if ipaddress.ip_address(self.peer_ip.strip()).version == 6:
-                    listener = f"tcp://[::]:{self.port}"
+                    listener = f"{proto}://[::]:{self.port}"
             except ValueError:
                 pass
 
@@ -225,15 +304,22 @@ class EasyTierConfig:
             "-m", self.name,
             "--hostname", self.hostname,
             "--network-secret", self.network_secret,
-            "--default-protocol", "tcp",
+            "--default-protocol", proto,
             "--listeners", listener,
             "--multi-thread",
             "--dev-name", self.interface_name,
             "--rpc-portal", f"127.0.0.1:{self.rpc_port}",
         ]
 
+        if self.disable_encryption:
+            args.append("-u")
+        if self.latency_first:
+            args.append("--latency-first")
+        if self.mtu is not None:
+            args.extend(["--mtu", str(self.mtu)])
+
         if self.peer_ip:
-            args.extend(["--peers", _format_peer_url(self.peer_ip, self.port)])
+            args.extend(["--peers", _format_peer_url(self.peer_ip, self.port, proto)])
 
         return args
 
@@ -262,16 +348,13 @@ class EasyTierManager:
             return False, "", str(e)
 
     def check_easytier_installed(self) -> bool:
-        """Check if EasyTier binary is installed."""
         return EASYTIER_BIN.exists() and os.access(EASYTIER_BIN, os.X_OK)
 
     def check_tunnel_exists(self) -> bool:
-        """Check if tunnel interface exists."""
         success, _, _ = self._run_command(["ip", "link", "show", self.config.interface_name])
         return success
 
     def _create_service_file(self) -> Tuple[bool, str]:
-        """Create systemd service file for this tunnel."""
         cmd = self.config.get_command_string()
 
         service_content = f"""[Unit]
@@ -301,7 +384,6 @@ WantedBy=multi-user.target
             return False, f"Failed to create service: {e}"
 
     def start_tunnel(self) -> Tuple[bool, str]:
-        """Start the EasyTier tunnel."""
         if not self.check_easytier_installed():
             return False, "EasyTier binary not found at /usr/local/bin/easytier-core"
 
@@ -321,13 +403,11 @@ WantedBy=multi-user.target
         return True, f"EasyTier tunnel '{self.config.name}' started"
 
     def stop_tunnel(self) -> Tuple[bool, str]:
-        """Stop the EasyTier tunnel."""
         self._run_command(["systemctl", "stop", self._service_name])
         self._run_command(["systemctl", "disable", self._service_name])
         return True, f"EasyTier tunnel '{self.config.name}' stopped"
 
     def restart_tunnel(self) -> Tuple[bool, str]:
-        """Restart the EasyTier tunnel."""
         self._create_service_file()
         success, _, stderr = self._run_command(["systemctl", "restart", self._service_name])
 
@@ -337,7 +417,6 @@ WantedBy=multi-user.target
         return True, f"EasyTier tunnel '{self.config.name}' restarted"
 
     def get_status(self) -> Tuple[bool, str]:
-        """Get tunnel status."""
         success, stdout, _ = self._run_command(["systemctl", "is-active", self._service_name])
         is_active = success and stdout.strip() == "active"
 
@@ -346,7 +425,6 @@ WantedBy=multi-user.target
         return False, "Stopped"
 
     def get_peer_info(self) -> List[Dict[str, Any]]:
-        """Get peer information from easytier-cli peer command for this tunnel's RPC portal."""
         if not EASYTIER_CLI.exists():
             return []
 
@@ -390,11 +468,9 @@ WantedBy=multi-user.target
         return peers
 
     def full_setup(self) -> Tuple[bool, str]:
-        """Full tunnel setup (create and start)."""
         return self.start_tunnel()
 
     def full_teardown(self) -> Tuple[bool, str]:
-        """Full tunnel teardown (stop and remove service)."""
         self.stop_tunnel()
 
         service_path = Path(f"/etc/systemd/system/{self._service_name}.service")
@@ -415,7 +491,6 @@ class EasyTierConfigManager:
         TUNNELS_DIR.mkdir(parents=True, exist_ok=True)
 
     def list_tunnels(self) -> List[str]:
-        """List all EasyTier tunnel names."""
         if not TUNNELS_DIR.exists():
             return []
 
@@ -447,7 +522,6 @@ class EasyTierConfigManager:
         return [EasyTierConfig(name) for name in self.list_tunnels()]
 
     def create_tunnel(self, name: str) -> EasyTierConfig:
-        """Create new EasyTier tunnel config with unique interface, ports, and subnet."""
         validate_tunnel_name(name)
         existing = self.get_all_tunnels()
         used_ifaces = {t.interface_name for t in existing}

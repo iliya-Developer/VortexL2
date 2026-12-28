@@ -23,6 +23,12 @@ except ImportError:
 
 from . import __version__
 from .config import TunnelConfig, ConfigManager
+from .network_check import (
+    check_subnet_conflict,
+    format_bytes,
+    probe_tunnel_connectivity,
+    suggest_free_subnets,
+)
 
 
 console = Console()
@@ -99,7 +105,7 @@ def prompt_valid_ip(label: str, default: Optional[str] = None, required: bool = 
         console.print("[dim]Format: X.X.X.X" + (" or X.X.X.X/PREFIX" if allow_cidr else "") + "[/]")
 
 
-def prompt_encap_type() -> str:
+def prompt_encap_type(default: str = "ip") -> str:
     """Prompt user to select encapsulation type."""
     console.print("\n[bold cyan]Select Encapsulation Type:[/]")
     console.print("  [1] IP  - Direct IP encapsulation")
@@ -109,16 +115,16 @@ def prompt_encap_type() -> str:
     choice = Prompt.ask(
         "[bold cyan]Select encapsulation[/]",
         choices=["1", "2"],
-        default="1",
+        default="2" if default == "udp" else "1",
     )
 
     return "ip" if choice == "1" else "udp"
 
 
-def prompt_udp_port() -> int:
+def prompt_udp_port(default: int = 55555) -> int:
     """Prompt user for UDP port."""
     while True:
-        port_str = Prompt.ask("[bold cyan]UDP port[/]", default="55555")
+        port_str = Prompt.ask("[bold cyan]UDP port[/]", default=str(default))
         try:
             port = int(port_str)
             if 1 <= port <= 65535:
@@ -150,7 +156,7 @@ def show_banner():
     console.print(banner_text)
     console.print(Panel(
         f"[bold white]Telegram:[/] [cyan]@iliyadevsh[/]  |  [bold white]Version:[/] [red]{__version__}[/]  |  [bold white]GitHub:[/] [cyan]github.com/iliya-Developer[/]",
-        title="[bold white]VortexL2 - L2TPv3 Tunnel Manager[/]",
+        title="[bold white]VortexL2 - L2TPv3 & EasyTier Tunnel Manager[/]",
         border_style="cyan",
         box=box.ROUNDED,
     ))
@@ -158,14 +164,18 @@ def show_banner():
 
 
 def show_main_menu() -> str:
-    """Display main menu and get user choice."""
+    """Display L2TPv3 main menu and get user choice."""
     menu_items = [
         ("1", "Install/Verify Prerequisites"),
         ("2", "Create Tunnel"),
-        ("3", "Delete Tunnel"),
-        ("4", "List Tunnels"),
-        ("5", "Port Forwards"),
-        ("6", "View Logs"),
+        ("3", "Edit Tunnel"),
+        ("4", "Delete Tunnel"),
+        ("5", "List Tunnels"),
+        ("6", "Port Forwards (TCP/UDP)"),
+        ("7", "Health & Watchdog"),
+        ("8", "DNS Manager"),
+        ("9", "Switch Mode (L2TPv3 ↔ EasyTier)"),
+        ("10", "View Logs"),
         ("0", "Exit"),
     ]
 
@@ -176,13 +186,13 @@ def show_main_menu() -> str:
     for opt, desc in menu_items:
         table.add_row(f"[{opt}]", desc)
 
-    console.print(Panel(table, title="[bold white]Main Menu[/]", border_style="blue"))
+    console.print(Panel(table, title="[bold white]L2TPv3 Main Menu[/]", border_style="blue"))
     return Prompt.ask("\n[bold cyan]Select option[/]", default="0")
 
 
 def show_forwards_menu(forward_mode: str = "none") -> str:
     """Display forwards submenu."""
-    mode_colors = {"none": "dim", "haproxy": "green", "socat": "yellow"}
+    mode_colors = {"none": "dim", "haproxy": "green", "socat": "yellow", "nftables": "cyan"}
     mode_color = mode_colors.get(forward_mode, "dim")
     mode_label = f"[{mode_color}]{forward_mode.upper()}[/]"
 
@@ -212,14 +222,15 @@ def show_forward_mode_menu(current_mode: str) -> str:
     """Display forward mode selection menu."""
     modes = [
         ("1", "none", "Disabled - Port forwarding off"),
-        ("2", "haproxy", "HAProxy - High performance port forwarding"),
-        ("3", "socat", "Socat - Simple port forwarding"),
+        ("2", "haproxy", "HAProxy - High performance TCP forwarding"),
+        ("3", "socat", "Socat - TCP & UDP per-port forwarding"),
+        ("4", "nftables", "nftables - Kernel-speed TCP & UDP NAT forwarding"),
         ("0", "", "Cancel"),
     ]
 
     table = Table(show_header=False, box=box.SIMPLE, padding=(0, 2))
     table.add_column("Option", style="bold cyan", width=4)
-    table.add_column("Mode", style="yellow", width=10)
+    table.add_column("Mode", style="yellow", width=12)
     table.add_column("Description", style="white")
 
     for opt, mode, desc in modes:
@@ -230,8 +241,22 @@ def show_forward_mode_menu(current_mode: str) -> str:
     return Prompt.ask("\n[bold cyan]Select mode[/]", default="0")
 
 
+def prompt_port_protocol(forward_mode: str) -> str:
+    """Prompt for port forward protocol based on active forward engine."""
+    if forward_mode == "haproxy":
+        console.print("[dim]HAProxy supports TCP only (switch to nftables or socat for UDP).[/]")
+        return "tcp"
+
+    console.print("\n[bold cyan]Select Protocol:[/]")
+    console.print("  [1] TCP")
+    console.print("  [2] UDP")
+    console.print("  [3] TCP + UDP")
+    choice = Prompt.ask("[bold cyan]Protocol[/]", choices=["1", "2", "3"], default="1")
+    return {"1": "tcp", "2": "udp", "3": "both"}[choice]
+
+
 def show_tunnel_list(manager: ConfigManager):
-    """Display list of all configured tunnels with status."""
+    """Display list of all configured L2TPv3 tunnels with real connectivity & traffic."""
     from .tunnel import TunnelManager
 
     tunnels = manager.get_all_tunnels()
@@ -239,27 +264,41 @@ def show_tunnel_list(manager: ConfigManager):
         console.print("[yellow]No tunnels configured.[/]")
         return
 
-    table = Table(title="Configured Tunnels", box=box.ROUNDED)
+    table = Table(title="Configured L2TPv3 Tunnels", box=box.ROUNDED)
     table.add_column("#", style="dim", width=3)
     table.add_column("Name", style="magenta")
-    table.add_column("Local IP", style="green")
-    table.add_column("Remote IP", style="cyan")
     table.add_column("Interface", style="yellow")
-    table.add_column("Tunnel ID", style="white")
+    table.add_column("Tunnel IP", style="green")
+    table.add_column("Remote IP", style="cyan")
+    table.add_column("Encap", style="white")
+    table.add_column("Traffic (RX/TX)", style="blue")
     table.add_column("Status", style="white")
 
     for i, config in enumerate(tunnels, 1):
         tunnel_mgr = TunnelManager(config)
-        is_running = tunnel_mgr.check_tunnel_exists() and tunnel_mgr.check_session_exists()
-        status = "[green]Running[/]" if is_running else "[red]Stopped[/]"
+        is_up = tunnel_mgr.check_tunnel_exists() and tunnel_mgr.check_session_exists()
+        encap_str = f"UDP:{config.udp_port}" if config.encap_type == "udp" else "IP"
+
+        if is_up:
+            probe = probe_tunnel_connectivity(config.remote_forward_ip, config.interface_name)
+            rx_tx = f"{format_bytes(probe['rx_bytes'])} / {format_bytes(probe['tx_bytes'])}"
+            if probe["reachable"]:
+                lat = f" ({probe['latency_ms']:.1f}ms)" if probe["latency_ms"] is not None else ""
+                status = f"[green]Connected{lat}[/]"
+            else:
+                status = "[yellow]Up (No Peer Reply)[/]"
+        else:
+            rx_tx = "-"
+            status = "[red]Stopped[/]"
 
         table.add_row(
             str(i),
             config.name,
-            config.local_ip or "-",
-            config.remote_ip or "-",
             config.interface_name,
-            str(config.tunnel_id),
+            config.interface_ip or "-",
+            config.remote_ip or "-",
+            encap_str,
+            rx_tx,
             status,
         )
 
@@ -332,7 +371,16 @@ def _prompt_positive_int(label: str, default: int, used_set: set, field_label: s
             console.print("[red]Invalid number, please enter an integer[/]")
 
 
-def prompt_tunnel_config(config: TunnelConfig, side: str, manager: ConfigManager = None) -> bool:
+def _warn_if_route_conflict(ip_or_cidr: str, exclude_iface: Optional[str] = None) -> None:
+    conflict = check_subnet_conflict(ip_or_cidr, exclude_ifaces={exclude_iface} if exclude_iface else None)
+    if conflict:
+        console.print(f"[yellow]⚠ Route warning: {conflict}[/]")
+        suggestions = suggest_free_subnets(count=3, prefix=30)
+        if suggestions:
+            console.print(f"[dim]Suggested free /30 subnets: {', '.join(suggestions)}[/]")
+
+
+def prompt_tunnel_config(config: TunnelConfig, side: str, manager: Optional[ConfigManager] = None) -> bool:
     """Prompt user for tunnel configuration based on side with unique defaults and duplicate validation."""
     console.print(f"\n[bold white]Configure Tunnel: {config.name}[/]")
     console.print(f"[bold]Side: [{'green' if side == 'IRAN' else 'magenta'}]{side}[/][/]")
@@ -340,7 +388,6 @@ def prompt_tunnel_config(config: TunnelConfig, side: str, manager: ConfigManager
 
     used_values = manager.get_used_values(exclude_tunnel=config.name) if manager else {}
 
-    # Use unique IDs/subnet allocated by ConfigManager.create_tunnel()
     alloc_iface_ip = (config.interface_ip or "10.30.30.1/30").split("/")[0]
     alloc_remote_fwd = config.remote_forward_ip or "10.30.30.2"
     alloc_tid = config.tunnel_id or 1000
@@ -390,13 +437,13 @@ def prompt_tunnel_config(config: TunnelConfig, side: str, manager: ConfigManager
     config.remote_ip = remote_ip
 
     console.print("\n[dim]Select L2TP encapsulation mode[/]")
-    encap_type = prompt_encap_type()
+    encap_type = prompt_encap_type(default=config.encap_type)
     config.encap_type = encap_type
     console.print(f"[green]✓ Encapsulation: {encap_type.upper()}[/]")
 
     if encap_type == "udp":
         console.print("\n[dim]Enter UDP port for L2TP tunnel[/]")
-        udp_port = prompt_udp_port()
+        udp_port = prompt_udp_port(default=config.udp_port)
         config.udp_port = udp_port
         console.print(f"[green]✓ UDP Port: {udp_port}[/]")
 
@@ -420,6 +467,7 @@ def prompt_tunnel_config(config: TunnelConfig, side: str, manager: ConfigManager
 
     if "/" not in interface_ip:
         interface_ip = f"{interface_ip}/30"
+    _warn_if_route_conflict(interface_ip, exclude_iface=config.interface_name)
     config.interface_ip = interface_ip
 
     if side == "IRAN":
@@ -449,6 +497,72 @@ def prompt_tunnel_config(config: TunnelConfig, side: str, manager: ConfigManager
     )
 
     console.print("\n[green]✓ Configuration saved![/]")
+    return True
+
+
+def prompt_edit_tunnel_config(config: TunnelConfig, manager: Optional[ConfigManager] = None) -> bool:
+    """Edit an existing L2TPv3 tunnel configuration keeping current values as defaults."""
+    console.print(f"\n[bold white]Edit L2TPv3 Tunnel: {config.name}[/]")
+    console.print("[dim]Press Enter to keep current value.[/]\n")
+
+    used_values = manager.get_used_values(exclude_tunnel=config.name) if manager else {}
+
+    local_ip = prompt_valid_ip("[bold green]Local Server Public IP[/]", default=config.local_ip, required=True)
+    if not local_ip:
+        return False
+
+    remote_ip = prompt_valid_ip("[bold cyan]Remote Server Public IP[/]", default=config.remote_ip, required=True)
+    if not remote_ip:
+        return False
+
+    encap_type = prompt_encap_type(default=config.encap_type)
+    udp_port = prompt_udp_port(default=config.udp_port) if encap_type == "udp" else config.udp_port
+
+    while True:
+        interface_ip = prompt_valid_ip(
+            "[bold yellow]Interface IP[/]",
+            default=config.interface_ip,
+            required=True,
+            allow_cidr=True,
+        )
+        if not interface_ip:
+            return False
+        ip_only = interface_ip.split("/")[0]
+        if used_values and ip_only in used_values.get("interface_ips", set()):
+            console.print(f"[red]Error: Interface IP {ip_only} is already used by another tunnel![/]")
+            continue
+        break
+
+    if "/" not in interface_ip:
+        interface_ip = f"{interface_ip}/30"
+    _warn_if_route_conflict(interface_ip, exclude_iface=config.interface_name)
+
+    remote_forward = prompt_valid_ip(
+        "[bold yellow]Remote Forward Target IP[/]",
+        default=config.remote_forward_ip,
+        required=True,
+    )
+    if not remote_forward:
+        return False
+
+    tid = _prompt_positive_int("[bold yellow]Tunnel ID[/]", config.tunnel_id, used_values.get("tunnel_ids", set()), "Tunnel ID")
+    ptid = _prompt_positive_int("[bold yellow]Peer Tunnel ID[/]", config.peer_tunnel_id, used_values.get("peer_tunnel_ids", set()), "Peer Tunnel ID")
+    sid = _prompt_positive_int("[bold yellow]Session ID[/]", config.session_id, used_values.get("session_ids", set()), "Session ID")
+    psid = _prompt_positive_int("[bold yellow]Peer Session ID[/]", config.peer_session_id, used_values.get("peer_session_ids", set()), "Peer Session ID")
+
+    config.local_ip = local_ip
+    config.remote_ip = remote_ip
+    config.encap_type = encap_type
+    config.udp_port = udp_port
+    config.interface_ip = interface_ip
+    config.remote_forward_ip = remote_forward
+    config.tunnel_id = tid
+    config.peer_tunnel_id = ptid
+    config.session_id = sid
+    config.peer_session_id = psid
+    config.save()
+
+    console.print("\n[green]✓ Configuration updated![/]")
     return True
 
 
@@ -511,11 +625,16 @@ def show_forwards_list(forwards: list):
 
     table = Table(title="Port Forwards", box=box.ROUNDED)
     table.add_column("Port", style="cyan", justify="right")
+    table.add_column("Proto", style="yellow")
     table.add_column("Tunnel", style="magenta")
     table.add_column("Remote Target", style="white")
     table.add_column("Status", style="white")
 
     for fwd in forwards:
+        proto = str(fwd.get("protocol", "tcp")).upper()
+        if proto == "BOTH":
+            proto = "TCP+UDP"
+
         if "active" in fwd:
             is_active = fwd.get("active", False)
             status = fwd.get("status_str") or ("active" if is_active else "inactive")
@@ -530,6 +649,7 @@ def show_forwards_list(forwards: list):
 
         table.add_row(
             str(fwd["port"]),
+            proto,
             fwd.get("tunnel", "-"),
             fwd.get("remote", "-"),
             f"[{status_style}]{status}[/]",
