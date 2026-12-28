@@ -17,6 +17,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -281,6 +282,91 @@ app.add_middleware(
 )
 
 _prev_samples: Dict[str, Any] = {}
+_prev_cpu_times: Optional[tuple[int, int]] = None
+
+
+def _collect_host_metrics() -> Dict[str, Any]:
+    """Collect lightweight Linux host CPU, memory, disk, uptime, and load metrics."""
+    global _prev_cpu_times
+
+    cpu_cores = os.cpu_count() or 1
+    cpu_percent = 0.0
+    try:
+        stat_line = Path("/proc/stat").read_text().splitlines()[0]
+        parts = [int(x) for x in stat_line.split()[1:9]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+        if _prev_cpu_times is not None:
+            prev_idle, prev_total = _prev_cpu_times
+            dt_total = total - prev_total
+            dt_idle = idle - prev_idle
+            if dt_total > 0:
+                cpu_percent = round(max(0.0, min(100.0, (1.0 - dt_idle / dt_total) * 100.0)), 1)
+        else:
+            load1 = os.getloadavg()[0]
+            cpu_percent = round(max(0.0, min(100.0, (load1 / cpu_cores) * 100.0)), 1)
+        _prev_cpu_times = (idle, total)
+    except Exception:
+        cpu_percent = 0.0
+
+    mem_total = 0
+    mem_used = 0
+    mem_percent = 0.0
+    try:
+        meminfo: Dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                num = v.strip().split()[0]
+                if num.isdigit():
+                    meminfo[k] = int(num) * 1024
+        mem_total = meminfo.get("MemTotal", 0)
+        mem_avail = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        mem_used = max(0, mem_total - mem_avail)
+        if mem_total > 0:
+            mem_percent = round((mem_used / mem_total) * 100.0, 1)
+    except Exception:
+        pass
+
+    disk_total = 0
+    disk_used = 0
+    disk_percent = 0.0
+    try:
+        st = os.statvfs("/")
+        disk_total = st.f_blocks * st.f_frsize
+        disk_free = st.f_bavail * st.f_frsize
+        disk_used = max(0, disk_total - disk_free)
+        if disk_total > 0:
+            disk_percent = round((disk_used / disk_total) * 100.0, 1)
+    except Exception:
+        pass
+
+    uptime_seconds = 0
+    try:
+        uptime_seconds = int(float(Path("/proc/uptime").read_text().split()[0]))
+    except Exception:
+        pass
+
+    load_avg = "0.00 · 0.00 · 0.00"
+    try:
+        l1, l5, l15 = os.getloadavg()
+        load_avg = f"{l1:.2f} · {l5:.2f} · {l15:.2f}"
+    except Exception:
+        pass
+
+    return {
+        "hostname": socket.gethostname(),
+        "cpu_percent": cpu_percent,
+        "cpu_cores": cpu_cores,
+        "mem_percent": mem_percent,
+        "mem_used_bytes": mem_used,
+        "mem_total_bytes": mem_total,
+        "disk_percent": disk_percent,
+        "disk_used_bytes": disk_used,
+        "disk_total_bytes": disk_total,
+        "uptime_seconds": uptime_seconds,
+        "load_avg": load_avg,
+    }
 
 
 def _service_state(unit: str) -> str:
@@ -375,6 +461,11 @@ async def api_overview(user: str = Depends(require_auth)):
         _prev_samples = new_samples
         snap["version"] = __version__
         snap["local_public_ip"] = get_local_ip()
+        snap["host"] = _collect_host_metrics()
+        snap["tunnel_counts"] = {
+            "l2tpv3": len(ConfigManager().list_tunnels()),
+            "easytier": len(EasyTierConfigManager().list_tunnels()),
+        }
         snap["services"] = {
             "tunnel": _service_state("vortexl2-tunnel.service"),
             "forward_daemon": _service_state("vortexl2-forward-daemon.service"),
