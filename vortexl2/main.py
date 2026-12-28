@@ -1282,15 +1282,17 @@ def handle_tunnel_tester_menu():
                 continue
             port_str = ui.Prompt.ask("[bold cyan]Probe Port[/]", default=str(DEFAULT_PROBE_PORT))
             token = ui.Prompt.ask("[bold cyan]Probe Token[/]", default=DEFAULT_PROBE_TOKEN)
+            count_str = ui.Prompt.ask("[bold cyan]Packets per transport (2-1000)[/]", default="5")
             try:
                 port = int(port_str)
+                count = max(2, min(1000, int(count_str)))
             except ValueError:
-                ui.show_error("Invalid port number")
+                ui.show_error("Invalid port or packet count")
                 ui.wait_for_enter()
                 continue
-            ui.show_info(f"Probing {target.strip()} across L2TPv3 & EasyTier transports...")
+            ui.show_info(f"Probing {target.strip()} ({count} packets/transport) across L2TPv3 & EasyTier...")
             try:
-                report = run_tunnel_test(target=target.strip(), port=port, token=token.strip())
+                report = run_tunnel_test(target=target.strip(), port=port, token=token.strip(), count=count)
                 _render_tunnel_test_report(report)
             except Exception as exc:
                 ui.show_error(str(exc))
@@ -1673,7 +1675,7 @@ Examples:
         "--count",
         type=int,
         default=5,
-        help="Probe packet count per transport (default: 5)",
+        help="Probe packet count per transport (default: 5, range: 2-1000)",
     )
     parser.add_argument(
         "--password",

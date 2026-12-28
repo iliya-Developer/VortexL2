@@ -705,6 +705,17 @@ def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monk
         r_run = client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 2})
         assert r_run.status_code == 200
         assert r_run.json()["mode"] == "two_way"
+
+        # High packet count up to 1000 supported; >1000 rejected
+        assert client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 1001}).status_code == 422
+        r_1000 = client.post("/api/tester/run", json={"target_ip": "127.0.0.1", "port": closed_port, "token": "api-tok", "count": 1000})
+        assert r_1000.status_code == 200
+        d_1000 = r_1000.json()
+        assert d_1000["mode"] == "two_way"
+        by_id_1000 = {r["id"]: r for r in d_1000["results"]}
+        assert by_id_1000["easytier_tcp"]["sent"] == 1000 and by_id_1000["easytier_tcp"]["received"] == 1000
+        assert by_id_1000["easytier_udp"]["sent"] == 1000 and by_id_1000["easytier_udp"]["received"] >= 950
+        assert by_id_1000["easytier_ws"]["sent"] == 1000 and by_id_1000["easytier_ws"]["received"] == 1000
     finally:
         r_stop = client.post("/api/tester/listener", json={"action": "stop"})
         assert r_stop.status_code == 200 and r_stop.json()["running"] is False

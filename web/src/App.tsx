@@ -448,6 +448,11 @@ export function App() {
   const handleRunTunnelTest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!testerTarget.trim()) return;
+    const pktCount = Number(testerCount);
+    if (!Number.isInteger(pktCount) || pktCount < 2 || pktCount > 1000) {
+      pushToast("negative", "Packets must be between 2 and 1000");
+      return;
+    }
     setTesterRunning(true);
     try {
       const res = await apiFetch<TunnelTestReport>("/api/tester/run", {
@@ -456,7 +461,7 @@ export function App() {
           target_ip: testerTarget.trim(),
           port: Number(testerPort),
           token: testerToken,
-          count: Number(testerCount),
+          count: pktCount,
         }),
       });
       setTesterReport(res);
@@ -1563,12 +1568,12 @@ export function App() {
                         />
                       </div>
                       <div className="field">
-                        <label className="field-label">Packets</label>
+                        <label className="field-label">Packets (2–1000)</label>
                         <input
                           className="input mono"
                           type="number"
                           min={2}
-                          max={15}
+                          max={1000}
                           value={testerCount}
                           onChange={(e) => setTesterCount(Number(e.target.value))}
                         />

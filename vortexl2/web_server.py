@@ -447,7 +447,7 @@ class TunnelTestRequest(BaseModel):
     target_ip: str
     port: int = Field(default=DEFAULT_PROBE_PORT, ge=1, le=65535)
     token: str = DEFAULT_PROBE_TOKEN
-    count: int = Field(default=5, ge=2, le=15)
+    count: int = Field(default=5, ge=2, le=1000)
 
 
 class WebPortRequest(BaseModel):

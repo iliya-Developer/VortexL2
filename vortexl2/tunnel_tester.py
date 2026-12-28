@@ -25,12 +25,15 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
 DEFAULT_PROBE_PORT = 20999
 DEFAULT_PROBE_TOKEN = "vortex-probe"
+MIN_PROBE_COUNT = 2
+MAX_PROBE_COUNT = 1000
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 RAW_L2TP_PREFIX = b"\x00\x00\x00\x00VXL2IP1:"
 
@@ -236,6 +239,11 @@ class ProbeServer:
 
             udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                try:
+                    udp_sock.setsockopt(socket.SOL_SOCKET, opt, 2 * 1024 * 1024)
+                except OSError:
+                    pass
             udp_sock.bind((self.host, self.bound_port))
             udp_sock.settimeout(0.5)
             self._udp_sock = udp_sock
@@ -247,6 +255,11 @@ class ProbeServer:
         # Raw IP protocol 115 (L2TPv3 IP encapsulation) requires root/CAP_NET_RAW
         try:
             raw_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, 115)
+            for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                try:
+                    raw_sock.setsockopt(socket.SOL_SOCKET, opt, 2 * 1024 * 1024)
+                except OSError:
+                    pass
             raw_sock.settimeout(0.5)
             self._raw_sock = raw_sock
             self.raw_ip_supported = True
@@ -320,7 +333,11 @@ class ProbeServer:
     def _handle_tcp_client(self, conn: socket.socket) -> None:
         sock: socket.socket = conn
         try:
-            sock.settimeout(3.0)
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            sock.settimeout(5.0)
             first = sock.recv(1, socket.MSG_PEEK)
             if not first:
                 return
@@ -575,22 +592,32 @@ def _summarize_rtts(rtts: List[float], sent: int) -> Dict[str, Any]:
 
 
 def _probe_icmp(target_ip: str, count: int = 4, timeout_sec: float = 1.5) -> Dict[str, Any]:
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if is_root:
+        icmp_count = count
+        interval = "0.005" if count > 50 else ("0.02" if count > 15 else "0.2")
+    else:
+        # Non-root Linux ping enforces minimum -i 0.2s
+        icmp_count = min(count, 25)
+        interval = "0.2"
+    wait_sec = max(1, int(round(min(timeout_sec, 1.5))))
+    proc_timeout = max(5, int(icmp_count * float(interval) + wait_sec + 4))
     try:
         proc = subprocess.run(
-            ["ping", "-c", str(count), "-W", str(max(1, int(round(timeout_sec)))), "-i", "0.2", target_ip],
+            ["ping", "-c", str(icmp_count), "-W", str(wait_sec), "-i", interval, target_ip],
             capture_output=True,
             text=True,
-            timeout=max(4, int(count * timeout_sec + 3)),
+            timeout=proc_timeout,
         )
         out = proc.stdout or ""
         rtts = [float(m) for m in re.findall(r"time[=<]\s*([\d.]+)\s*ms", out)]
         loss_match = re.search(r"([\d.]+)%\s*packet loss", out)
-        summary = _summarize_rtts(rtts, count)
+        summary = _summarize_rtts(rtts, icmp_count)
         if loss_match and not rtts:
             summary["loss_pct"] = float(loss_match.group(1))
         return summary
     except Exception as exc:
-        res = _summarize_rtts([], count)
+        res = _summarize_rtts([], icmp_count)
         res["note"] = str(exc)
         return res
 
@@ -665,25 +692,62 @@ def _probe_tcp_echo(target_ip: str, port: int, token: str, count: int, timeout_s
     rtts: List[float] = []
     throughput_mbps: Optional[float] = None
     note = ""
+    pre_count = count if count <= 20 else min(3, count)
     try:
         with socket.create_connection((target_ip, port), timeout=timeout_sec) as sock:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             sock.settimeout(timeout_sec)
-            for seq in range(count):
+            for seq in range(pre_count):
                 t0 = time.perf_counter()
                 sock.sendall(f"VXTCP1:{token}:PING:{seq}\n".encode("utf-8"))
                 resp = sock.recv(1024).decode("utf-8", errors="ignore").strip()
                 if resp == f"VXTCP1:OK:{seq}":
                     rtts.append((time.perf_counter() - t0) * 1000.0)
-            # Lightweight 128KB burst to estimate TCP throughput
-            burst_payload = f"VXTCP1:{token}:BURST:".encode("utf-8") + (b"X" * 131072) + b"\n"
-            t_b0 = time.perf_counter()
-            sock.sendall(burst_payload)
-            resp_b = sock.recv(1024).decode("utf-8", errors="ignore").strip()
-            dt = max(0.0005, time.perf_counter() - t_b0)
-            if resp_b.startswith("VXTCP1:BURST_OK:"):
-                throughput_mbps = round((len(burst_payload) * 8.0) / (dt * 1_000_000.0), 1)
+            if rtts:
+                # Lightweight 128KB burst to estimate TCP throughput
+                burst_payload = f"VXTCP1:{token}:BURST:".encode("utf-8") + (b"X" * 131072) + b"\n"
+                t_b0 = time.perf_counter()
+                sock.sendall(burst_payload)
+                resp_b = sock.recv(1024).decode("utf-8", errors="ignore").strip()
+                dt = max(0.0005, time.perf_counter() - t_b0)
+                if resp_b.startswith("VXTCP1:BURST_OK:"):
+                    throughput_mbps = round((len(burst_payload) * 8.0) / (dt * 1_000_000.0), 1)
     except Exception as exc:
         note = str(exc)
+
+    if count > pre_count and rtts:
+        remaining = list(range(pre_count, count))
+        workers = min(16, max(4, count // 40))
+        chunks = [remaining[i::workers] for i in range(workers) if remaining[i::workers]]
+        lock = threading.Lock()
+
+        def _worker(seqs: List[int]) -> None:
+            local_rtts: List[float] = []
+            try:
+                with socket.create_connection((target_ip, port), timeout=timeout_sec) as wsock:
+                    try:
+                        wsock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                    wsock.settimeout(timeout_sec)
+                    for seq in seqs:
+                        t0 = time.perf_counter()
+                        wsock.sendall(f"VXTCP1:{token}:PING:{seq}\n".encode("utf-8"))
+                        resp = wsock.recv(1024).decode("utf-8", errors="ignore").strip()
+                        if resp == f"VXTCP1:OK:{seq}":
+                            local_rtts.append((time.perf_counter() - t0) * 1000.0)
+            except Exception:
+                pass
+            if local_rtts:
+                with lock:
+                    rtts.extend(local_rtts)
+
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            list(pool.map(_worker, chunks))
+
     res = _summarize_rtts(rtts, count)
     res["throughput_mbps"] = throughput_mbps
     if note and not res["reachable"]:
@@ -703,9 +767,16 @@ def _probe_udp_echo(
     rtts: List[float] = []
     note = ""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(timeout_sec)
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, 2 * 1024 * 1024)
+        except OSError:
+            pass
+    pkt_timeout = min(timeout_sec, 1.0) if count > 20 else timeout_sec
+    sock.settimeout(pkt_timeout)
+    pre_count = min(5, count)
     try:
-        for seq in range(count):
+        for seq in range(pre_count):
             prefix = f"{magic}:{token}:{seq}:".encode("utf-8")
             pad_len = max(0, pad_bytes - len(prefix))
             pkt = prefix + (b"P" * pad_len)
@@ -719,6 +790,68 @@ def _probe_udp_echo(
                 continue
             except Exception as exc:
                 note = str(exc)
+
+        if count > pre_count and rtts:
+            if count <= 20:
+                for seq in range(pre_count, count):
+                    prefix = f"{magic}:{token}:{seq}:".encode("utf-8")
+                    pad_len = max(0, pad_bytes - len(prefix))
+                    pkt = prefix + (b"P" * pad_len)
+                    t0 = time.perf_counter()
+                    try:
+                        sock.sendto(pkt, (target_ip, port))
+                        data, _ = sock.recvfrom(2048)
+                        if data.decode("utf-8", errors="ignore").strip() == f"{magic}:OK:{seq}":
+                            rtts.append((time.perf_counter() - t0) * 1000.0)
+                    except socket.timeout:
+                        continue
+                    except Exception as exc:
+                        note = str(exc)
+            else:
+                send_times: Dict[int, float] = {}
+                seen: set[int] = set()
+                done_sending = threading.Event()
+                sock.settimeout(0.2)
+                expected_prefix = f"{magic}:OK:"
+
+                def _recv_loop() -> None:
+                    drain_deadline: Optional[float] = None
+                    while len(seen) < (count - pre_count):
+                        if done_sending.is_set():
+                            if drain_deadline is None:
+                                drain_deadline = time.perf_counter() + min(timeout_sec, 1.5)
+                            elif time.perf_counter() >= drain_deadline:
+                                break
+                        try:
+                            data, _ = sock.recvfrom(2048)
+                            recv_ts = time.perf_counter()
+                            text = data.decode("utf-8", errors="ignore").strip()
+                            if text.startswith(expected_prefix):
+                                seq_str = text[len(expected_prefix):]
+                                if seq_str.isdigit():
+                                    seq_num = int(seq_str)
+                                    if seq_num in send_times and seq_num not in seen:
+                                        seen.add(seq_num)
+                                        rtts.append((recv_ts - send_times[seq_num]) * 1000.0)
+                        except socket.timeout:
+                            continue
+                        except Exception:
+                            break
+
+                rx_thread = threading.Thread(target=_recv_loop, daemon=True)
+                rx_thread.start()
+                for seq in range(pre_count, count):
+                    prefix = f"{magic}:{token}:{seq}:".encode("utf-8")
+                    pad_len = max(0, pad_bytes - len(prefix))
+                    pkt = prefix + (b"P" * pad_len)
+                    send_times[seq] = time.perf_counter()
+                    try:
+                        sock.sendto(pkt, (target_ip, port))
+                    except Exception as exc:
+                        note = str(exc)
+                    time.sleep(0.002)
+                done_sending.set()
+                rx_thread.join(timeout=min(timeout_sec, 1.5) + 1.0)
     finally:
         sock.close()
     res = _summarize_rtts(rtts, count)
@@ -727,20 +860,24 @@ def _probe_udp_echo(
     return res
 
 
-def _probe_ws_echo(
+def _ws_single_session_echo(
     target_ip: str,
     port: int,
     token: str,
-    count: int,
+    seqs: List[int],
     timeout_sec: float,
     use_tls: bool = False,
-) -> Dict[str, Any]:
+) -> Tuple[List[float], str]:
     rtts: List[float] = []
     note = ""
     raw_sock: Optional[socket.socket] = None
     sock: Optional[socket.socket] = None
     try:
         raw_sock = socket.create_connection((target_ip, port), timeout=timeout_sec)
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         raw_sock.settimeout(timeout_sec)
         if use_tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -771,7 +908,7 @@ def _probe_ws_echo(
         if b"101 Switching Protocols" not in resp_buf:
             raise RuntimeError("WebSocket upgrade rejected")
 
-        for seq in range(count):
+        for seq in seqs:
             t0 = time.perf_counter()
             msg = f"VXWS1:{token}:{seq}".encode("utf-8")
             sock.sendall(_ws_encode_frame(msg, mask=True, opcode=0x1))
@@ -787,6 +924,38 @@ def _probe_ws_echo(
                     s.close()
                 except Exception:
                     pass
+    return rtts, note
+
+
+def _probe_ws_echo(
+    target_ip: str,
+    port: int,
+    token: str,
+    count: int,
+    timeout_sec: float,
+    use_tls: bool = False,
+) -> Dict[str, Any]:
+    pre_count = count if count <= 20 else min(3, count)
+    rtts, note = _ws_single_session_echo(
+        target_ip, port, token, list(range(pre_count)), timeout_sec, use_tls=use_tls
+    )
+    if count > pre_count and rtts:
+        remaining = list(range(pre_count, count))
+        workers = min(16, max(4, count // 40))
+        chunks = [remaining[i::workers] for i in range(workers) if remaining[i::workers]]
+        lock = threading.Lock()
+
+        def _worker(seqs: List[int]) -> None:
+            local_rtts, _ = _ws_single_session_echo(
+                target_ip, port, token, seqs, timeout_sec, use_tls=use_tls
+            )
+            if local_rtts:
+                with lock:
+                    rtts.extend(local_rtts)
+
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            list(pool.map(_worker, chunks))
+
     res = _summarize_rtts(rtts, count)
     if note and not res["reachable"]:
         res["note"] = note
@@ -807,15 +976,23 @@ def _probe_raw_l2tp_ip(target_ip: str, token: str, count: int, timeout_sec: floa
         res["note"] = str(exc)
         return res
 
-    sock.settimeout(timeout_sec)
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, 2 * 1024 * 1024)
+        except OSError:
+            pass
+
+    pkt_timeout = min(timeout_sec, 1.0) if count > 20 else timeout_sec
+    sock.settimeout(pkt_timeout)
+    pre_count = min(5, count)
     try:
-        for seq in range(count):
+        for seq in range(pre_count):
             pkt = RAW_L2TP_PREFIX + f"{token}:{seq}".encode("utf-8")
             expected = RAW_L2TP_PREFIX + f"OK:{seq}".encode("utf-8")
             t0 = time.perf_counter()
             try:
                 sock.sendto(pkt, (target_ip, 0))
-                deadline = time.perf_counter() + timeout_sec
+                deadline = time.perf_counter() + pkt_timeout
                 while time.perf_counter() < deadline:
                     rem = max(0.05, deadline - time.perf_counter())
                     sock.settimeout(rem)
@@ -828,6 +1005,74 @@ def _probe_raw_l2tp_ip(target_ip: str, token: str, count: int, timeout_sec: floa
                         break
             except socket.timeout:
                 continue
+
+        if count > pre_count and rtts:
+            if count <= 20:
+                for seq in range(pre_count, count):
+                    pkt = RAW_L2TP_PREFIX + f"{token}:{seq}".encode("utf-8")
+                    expected = RAW_L2TP_PREFIX + f"OK:{seq}".encode("utf-8")
+                    t0 = time.perf_counter()
+                    try:
+                        sock.sendto(pkt, (target_ip, 0))
+                        deadline = time.perf_counter() + pkt_timeout
+                        while time.perf_counter() < deadline:
+                            rem = max(0.05, deadline - time.perf_counter())
+                            sock.settimeout(rem)
+                            data, addr = sock.recvfrom(4096)
+                            if addr[0] != target_ip or len(data) < 24:
+                                continue
+                            ihl = (data[0] & 0x0F) * 4
+                            if data[ihl:] == expected:
+                                rtts.append((time.perf_counter() - t0) * 1000.0)
+                                break
+                    except socket.timeout:
+                        continue
+            else:
+                send_times: Dict[int, float] = {}
+                seen: set[int] = set()
+                done_sending = threading.Event()
+                sock.settimeout(0.2)
+                ok_prefix = RAW_L2TP_PREFIX + b"OK:"
+
+                def _raw_recv_loop() -> None:
+                    drain_deadline: Optional[float] = None
+                    while len(seen) < (count - pre_count):
+                        if done_sending.is_set():
+                            if drain_deadline is None:
+                                drain_deadline = time.perf_counter() + min(timeout_sec, 1.5)
+                            elif time.perf_counter() >= drain_deadline:
+                                break
+                        try:
+                            data, addr = sock.recvfrom(4096)
+                            recv_ts = time.perf_counter()
+                            if addr[0] != target_ip or len(data) < 24:
+                                continue
+                            ihl = (data[0] & 0x0F) * 4
+                            payload = data[ihl:]
+                            if payload.startswith(ok_prefix):
+                                seq_str = payload[len(ok_prefix):].decode("utf-8", errors="ignore").strip()
+                                if seq_str.isdigit():
+                                    seq_num = int(seq_str)
+                                    if seq_num in send_times and seq_num not in seen:
+                                        seen.add(seq_num)
+                                        rtts.append((recv_ts - send_times[seq_num]) * 1000.0)
+                        except socket.timeout:
+                            continue
+                        except Exception:
+                            break
+
+                rx_thread = threading.Thread(target=_raw_recv_loop, daemon=True)
+                rx_thread.start()
+                for seq in range(pre_count, count):
+                    pkt = RAW_L2TP_PREFIX + f"{token}:{seq}".encode("utf-8")
+                    send_times[seq] = time.perf_counter()
+                    try:
+                        sock.sendto(pkt, (target_ip, 0))
+                    except Exception:
+                        pass
+                    time.sleep(0.002)
+                done_sending.set()
+                rx_thread.join(timeout=min(timeout_sec, 1.5) + 1.0)
     finally:
         sock.close()
     return _summarize_rtts(rtts, count)
@@ -872,257 +1117,266 @@ def run_tunnel_test(
     if not target_ip:
         raise ValueError(err or "Invalid target")
 
-    count = max(2, min(15, int(count)))
+    count = max(MIN_PROBE_COUNT, min(MAX_PROBE_COUNT, int(count)))
     port = max(1, min(65535, int(port)))
     token = (token or DEFAULT_PROBE_TOKEN).strip() or DEFAULT_PROBE_TOKEN
     readiness = check_local_readiness()
 
-    icmp = _probe_icmp(target_ip, count=count, timeout_sec=timeout_sec)
-    tcp_hello_ok, remote_caps, hello_err = _probe_tcp_hello(target_ip, port, token, timeout_sec=timeout_sec)
-    udp_hello_ok = False
-    raw_hello_ok = False
-    if not tcp_hello_ok:
-        udp_hello_ok, udp_caps, udp_err = _probe_udp_hello(target_ip, port, token, timeout_sec=timeout_sec)
-        if udp_hello_ok:
-            remote_caps = udp_caps
-        else:
-            raw_hello_ok = _probe_raw_hello(target_ip, token, timeout_sec=min(2.0, timeout_sec))
-            if raw_hello_ok:
-                remote_caps = {"raw115": True, "tls": False}
-            elif udp_err and "mismatch" in udp_err.lower():
-                hello_err = udp_err
+    icmp_pool = ThreadPoolExecutor(max_workers=1)
+    icmp_future = icmp_pool.submit(_probe_icmp, target_ip, count, timeout_sec)
+    icmp: Optional[Dict[str, Any]] = None
+    try:
+        tcp_hello_ok, remote_caps, hello_err = _probe_tcp_hello(target_ip, port, token, timeout_sec=timeout_sec)
+        udp_hello_ok = False
+        raw_hello_ok = False
+        if not tcp_hello_ok:
+            udp_hello_ok, udp_caps, udp_err = _probe_udp_hello(target_ip, port, token, timeout_sec=timeout_sec)
+            if udp_hello_ok:
+                remote_caps = udp_caps
+            else:
+                raw_hello_ok = _probe_raw_hello(target_ip, token, timeout_sec=min(2.0, timeout_sec))
+                if raw_hello_ok:
+                    remote_caps = {"raw115": True, "tls": False}
+                elif udp_err and "mismatch" in udp_err.lower():
+                    hello_err = udp_err
 
-    listener_ok = tcp_hello_ok or udp_hello_ok or raw_hello_ok
-    diag_summary: Optional[str] = None
+        listener_ok = tcp_hello_ok or udp_hello_ok or raw_hello_ok
+        diag_summary: Optional[str] = None
 
-    results: List[Dict[str, Any]] = []
-    tcp_ports_checked: List[Dict[str, Any]] = []
+        results: List[Dict[str, Any]] = []
+        tcp_ports_checked: List[Dict[str, Any]] = []
 
-    if listener_ok:
-        mode = "two_way"
-        # 1. L2TPv3 IP (Proto 115)
-        if remote_caps.get("raw115"):
-            l2_ip = _probe_raw_l2tp_ip(target_ip, token, count, timeout_sec)
-        else:
-            l2_ip = _summarize_rtts([], count)
-            l2_ip["status"] = "skipped"
-            l2_ip["note"] = "Remote listener lacks root privileges for raw IP proto 115"
-        results.append({
-            "id": "l2tpv3_ip",
-            "engine": "l2tpv3",
-            "protocol": "ip",
-            "label": "L2TPv3 (IP Direct · Proto 115)",
-            "status": l2_ip.get("status") or ("pass" if l2_ip["reachable"] else "blocked"),
-            "note": l2_ip.get("note") or ("Direct IP proto 115 passed" if l2_ip["reachable"] else "IP proto 115 dropped by firewall/NAT"),
-            **{k: l2_ip[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
-        })
-
-        # 2. L2TPv3 UDP (1380B MTU payload)
-        l2_udp = _probe_udp_echo(target_ip, port, token, "VXL2U1", count, timeout_sec, pad_bytes=1380)
-        results.append({
-            "id": "l2tpv3_udp",
-            "engine": "l2tpv3",
-            "protocol": "udp",
-            "label": "L2TPv3 (UDP Encap · 1380B MTU)",
-            "status": "pass" if l2_udp["reachable"] else "blocked",
-            "note": l2_udp.get("note") or ("UDP 1380B MTU passed" if l2_udp["reachable"] else "UDP blocked or MTU dropped"),
-            **{k: l2_udp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
-        })
-
-        # 3. EasyTier TCP
-        et_tcp = _probe_tcp_echo(target_ip, port, token, count, timeout_sec)
-        tp_note = f" · ~{et_tcp['throughput_mbps']} Mbps burst" if et_tcp.get("throughput_mbps") else ""
-        results.append({
-            "id": "easytier_tcp",
-            "engine": "easytier",
-            "protocol": "tcp",
-            "label": "EasyTier (TCP)",
-            "status": "pass" if et_tcp["reachable"] else "blocked",
-            "note": et_tcp.get("note") or (f"TCP handshake & echo passed{tp_note}" if et_tcp["reachable"] else "TCP blocked"),
-            "throughput_mbps": et_tcp.get("throughput_mbps"),
-            **{k: et_tcp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
-        })
-
-        # 4. EasyTier UDP
-        et_udp = _probe_udp_echo(target_ip, port, token, "VXUDP1", count, timeout_sec, pad_bytes=64)
-        results.append({
-            "id": "easytier_udp",
-            "engine": "easytier",
-            "protocol": "udp",
-            "label": "EasyTier (UDP)",
-            "status": "pass" if et_udp["reachable"] else "blocked",
-            "note": et_udp.get("note") or ("UDP echo passed" if et_udp["reachable"] else "UDP blocked"),
-            **{k: et_udp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
-        })
-
-        # 5. EasyTier WS
-        et_ws = _probe_ws_echo(target_ip, port, token, count, timeout_sec, use_tls=False)
-        results.append({
-            "id": "easytier_ws",
-            "engine": "easytier",
-            "protocol": "ws",
-            "label": "EasyTier (WS · WebSocket)",
-            "status": "pass" if et_ws["reachable"] else "blocked",
-            "note": et_ws.get("note") or ("WebSocket upgrade & echo passed" if et_ws["reachable"] else "WebSocket blocked"),
-            **{k: et_ws[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
-        })
-
-        # 6. EasyTier WSS
-        if remote_caps.get("tls"):
-            et_wss = _probe_ws_echo(target_ip, port, token, count, timeout_sec, use_tls=True)
-            wss_status = "pass" if et_wss["reachable"] else "blocked"
-            wss_note = et_wss.get("note") or ("TLS + WebSocket passed" if et_wss["reachable"] else "TLS/WSS blocked")
-        else:
-            et_wss = _summarize_rtts([], count)
-            wss_status = "skipped"
-            wss_note = "Remote listener TLS disabled (openssl missing)"
-        results.append({
-            "id": "easytier_wss",
-            "engine": "easytier",
-            "protocol": "wss",
-            "label": "EasyTier (WSS · TLS WebSocket)",
-            "status": wss_status,
-            "note": wss_note,
-            **{k: et_wss[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
-        })
-
-        # 7. EasyTier WG
-        et_wg = _probe_udp_echo(target_ip, port, token, "VXWG01", count, timeout_sec, pad_bytes=148)
-        results.append({
-            "id": "easytier_wg",
-            "engine": "easytier",
-            "protocol": "wg",
-            "label": "EasyTier (WG · WireGuard UDP)",
-            "status": "pass" if et_wg["reachable"] else "blocked",
-            "note": et_wg.get("note") or ("WireGuard-sized UDP passed" if et_wg["reachable"] else "WireGuard UDP blocked"),
-            **{k: et_wg[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
-        })
-
-        passing = [r for r in results if r["status"] == "pass" and r["reachable"]]
-        passing.sort(key=_score_candidate)
-        if passing:
-            best = passing[0]
-            blocked_labels = [r["label"] for r in results if r["status"] == "blocked"]
-            blocked_hint = f" Blocked: {', '.join(blocked_labels[:2])}." if blocked_labels else ""
-            recommended = {
-                "engine": best["engine"],
-                "protocol": best["protocol"],
-                "label": best["label"],
-                "avg_ms": best["avg_ms"],
-                "jitter_ms": best["jitter_ms"],
-                "loss_pct": best["loss_pct"],
-                "reason": (
-                    f"Lowest combined latency/jitter/loss ({best['avg_ms']} ms avg, "
-                    f"{best['jitter_ms']} ms jitter, {best['loss_pct']}% loss).{blocked_hint}"
-                ),
-                "prefill": {
-                    "mode": best["engine"],
-                    "remote_ip": target_ip,
-                    "encap_type": best["protocol"] if best["engine"] == "l2tpv3" else "ip",
-                    "et_protocol": best["protocol"] if best["engine"] == "easytier" else "wss",
-                },
-            }
-        else:
-            recommended = {
-                "engine": "easytier",
-                "protocol": "wss",
-                "label": "No passing transport detected",
-                "avg_ms": None,
-                "jitter_ms": None,
-                "loss_pct": 100.0,
-                "reason": "All probed protocols failed or timed out. Check firewall rules on both servers.",
-                "prefill": None,
-            }
-    else:
-        mode = "one_way"
-        for p in sorted({22, 80, 443, 8080, port}):
-            tcp_ports_checked.append(_probe_tcp_port_only(target_ip, p, timeout_sec=1.2))
-
-        open_ports = [x for x in tcp_ports_checked if x["open"]]
-        err_low = (hello_err or "").lower()
-        if "mismatch" in err_low:
-            diag_summary = f"Probe token mismatch on :{port}. Make sure Shared Token matches on both servers."
-        elif "refused" in err_low:
-            diag_summary = (
-                f"Port :{port} refused connection — Probe Listener is not running on {target_ip}:{port} "
-                f"(or listening on a different port)."
-            )
-        elif "timed out" in err_low or "timeout" in err_low:
-            open_hint = (
-                f" (Open TCP ports detected: {', '.join(':' + str(x['port']) for x in open_ports)})"
-                if open_ports
-                else ""
-            )
-            diag_summary = (
-                f"Probe port :{port} timed out — blocked by firewall / Cloud Security Group on {target_ip}.{open_hint} "
-                f"Allow TCP/UDP {port} (and IP Proto 115) on the remote server, or set Listen Port & Probe Port to an open port."
-            )
-        else:
-            diag_summary = f"Remote probe listener unreachable on :{port} ({hello_err or 'no response'})."
-
-        for row_id, eng, proto, label in [
-            ("l2tpv3_ip", "l2tpv3", "ip", "L2TPv3 (IP Direct · Proto 115)"),
-            ("l2tpv3_udp", "l2tpv3", "udp", "L2TPv3 (UDP Encap)"),
-            ("easytier_wss", "easytier", "wss", "EasyTier (WSS · TLS WebSocket)"),
-            ("easytier_tcp", "easytier", "tcp", "EasyTier (TCP)"),
-            ("easytier_udp", "easytier", "udp", "EasyTier (UDP)"),
-            ("easytier_ws", "easytier", "ws", "EasyTier (WS · WebSocket)"),
-            ("easytier_wg", "easytier", "wg", "EasyTier (WG · WireGuard UDP)"),
-        ]:
+        if listener_ok:
+            mode = "two_way"
+            # 1. L2TPv3 IP (Proto 115)
+            if remote_caps.get("raw115"):
+                l2_ip = _probe_raw_l2tp_ip(target_ip, token, count, timeout_sec)
+            else:
+                l2_ip = _summarize_rtts([], count)
+                l2_ip["status"] = "skipped"
+                l2_ip["note"] = "Remote listener lacks root privileges for raw IP proto 115"
             results.append({
-                "id": row_id,
-                "engine": eng,
-                "protocol": proto,
-                "label": label,
-                "status": "untested",
-                "note": diag_summary,
-                "reachable": False,
-                "sent": 0,
-                "received": 0,
-                "loss_pct": None,
-                "avg_ms": None,
-                "min_ms": None,
-                "max_ms": None,
-                "jitter_ms": None,
+                "id": "l2tpv3_ip",
+                "engine": "l2tpv3",
+                "protocol": "ip",
+                "label": "L2TPv3 (IP Direct · Proto 115)",
+                "status": l2_ip.get("status") or ("pass" if l2_ip["reachable"] else "blocked"),
+                "note": l2_ip.get("note") or ("Direct IP proto 115 passed" if l2_ip["reachable"] else "IP proto 115 dropped by firewall/NAT"),
+                **{k: l2_ip[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
             })
 
-        if icmp["reachable"] or open_ports:
-            best_tcp = min(open_ports, key=lambda x: x["latency_ms"] or 9999.0) if open_ports else None
-            if icmp["reachable"]:
-                lat_hint = f"ICMP {icmp['avg_ms']} ms ({icmp['loss_pct']}% loss)"
-            elif best_tcp is not None:
-                lat_hint = f"TCP :{best_tcp['port']} open ({best_tcp['latency_ms']} ms)"
+            # 2. L2TPv3 UDP (1380B MTU payload)
+            l2_udp = _probe_udp_echo(target_ip, port, token, "VXL2U1", count, timeout_sec, pad_bytes=1380)
+            results.append({
+                "id": "l2tpv3_udp",
+                "engine": "l2tpv3",
+                "protocol": "udp",
+                "label": "L2TPv3 (UDP Encap · 1380B MTU)",
+                "status": "pass" if l2_udp["reachable"] else "blocked",
+                "note": l2_udp.get("note") or ("UDP 1380B MTU passed" if l2_udp["reachable"] else "UDP blocked or MTU dropped"),
+                **{k: l2_udp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+            })
+
+            # 3. EasyTier TCP
+            et_tcp = _probe_tcp_echo(target_ip, port, token, count, timeout_sec)
+            tp_note = f" · ~{et_tcp['throughput_mbps']} Mbps burst" if et_tcp.get("throughput_mbps") else ""
+            results.append({
+                "id": "easytier_tcp",
+                "engine": "easytier",
+                "protocol": "tcp",
+                "label": "EasyTier (TCP)",
+                "status": "pass" if et_tcp["reachable"] else "blocked",
+                "note": et_tcp.get("note") or (f"TCP handshake & echo passed{tp_note}" if et_tcp["reachable"] else "TCP blocked"),
+                "throughput_mbps": et_tcp.get("throughput_mbps"),
+                **{k: et_tcp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+            })
+
+            # 4. EasyTier UDP
+            et_udp = _probe_udp_echo(target_ip, port, token, "VXUDP1", count, timeout_sec, pad_bytes=64)
+            results.append({
+                "id": "easytier_udp",
+                "engine": "easytier",
+                "protocol": "udp",
+                "label": "EasyTier (UDP)",
+                "status": "pass" if et_udp["reachable"] else "blocked",
+                "note": et_udp.get("note") or ("UDP echo passed" if et_udp["reachable"] else "UDP blocked"),
+                **{k: et_udp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+            })
+
+            # 5. EasyTier WS
+            et_ws = _probe_ws_echo(target_ip, port, token, count, timeout_sec, use_tls=False)
+            results.append({
+                "id": "easytier_ws",
+                "engine": "easytier",
+                "protocol": "ws",
+                "label": "EasyTier (WS · WebSocket)",
+                "status": "pass" if et_ws["reachable"] else "blocked",
+                "note": et_ws.get("note") or ("WebSocket upgrade & echo passed" if et_ws["reachable"] else "WebSocket blocked"),
+                **{k: et_ws[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+            })
+
+            # 6. EasyTier WSS
+            if remote_caps.get("tls"):
+                et_wss = _probe_ws_echo(target_ip, port, token, count, timeout_sec, use_tls=True)
+                wss_status = "pass" if et_wss["reachable"] else "blocked"
+                wss_note = et_wss.get("note") or ("TLS + WebSocket passed" if et_wss["reachable"] else "TLS/WSS blocked")
             else:
-                lat_hint = "Reachable"
-            recommended = {
+                et_wss = _summarize_rtts([], count)
+                wss_status = "skipped"
+                wss_note = "Remote listener TLS disabled (openssl missing)"
+            results.append({
+                "id": "easytier_wss",
                 "engine": "easytier",
                 "protocol": "wss",
-                "label": "EasyTier (WSS) — Preliminary",
-                "avg_ms": icmp["avg_ms"] if icmp["reachable"] else (best_tcp["latency_ms"] if best_tcp else None),
-                "jitter_ms": icmp["jitter_ms"],
-                "loss_pct": icmp["loss_pct"] if icmp["reachable"] else 0.0,
-                "reason": f"One-way check passed ({lat_hint}). {diag_summary}",
-                "prefill": {
-                    "mode": "easytier",
-                    "remote_ip": target_ip,
-                    "encap_type": "udp",
-                    "et_protocol": "wss",
-                },
-            }
+                "label": "EasyTier (WSS · TLS WebSocket)",
+                "status": wss_status,
+                "note": wss_note,
+                **{k: et_wss[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+            })
+
+            # 7. EasyTier WG
+            et_wg = _probe_udp_echo(target_ip, port, token, "VXWG01", count, timeout_sec, pad_bytes=148)
+            results.append({
+                "id": "easytier_wg",
+                "engine": "easytier",
+                "protocol": "wg",
+                "label": "EasyTier (WG · WireGuard UDP)",
+                "status": "pass" if et_wg["reachable"] else "blocked",
+                "note": et_wg.get("note") or ("WireGuard-sized UDP passed" if et_wg["reachable"] else "WireGuard UDP blocked"),
+                **{k: et_wg[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+            })
+
+            passing = [r for r in results if r["status"] == "pass" and r["reachable"]]
+            passing.sort(key=_score_candidate)
+            if passing:
+                best = passing[0]
+                blocked_labels = [r["label"] for r in results if r["status"] == "blocked"]
+                blocked_hint = f" Blocked: {', '.join(blocked_labels[:2])}." if blocked_labels else ""
+                recommended = {
+                    "engine": best["engine"],
+                    "protocol": best["protocol"],
+                    "label": best["label"],
+                    "avg_ms": best["avg_ms"],
+                    "jitter_ms": best["jitter_ms"],
+                    "loss_pct": best["loss_pct"],
+                    "reason": (
+                        f"Lowest combined latency/jitter/loss ({best['avg_ms']} ms avg, "
+                        f"{best['jitter_ms']} ms jitter, {best['loss_pct']}% loss).{blocked_hint}"
+                    ),
+                    "prefill": {
+                        "mode": best["engine"],
+                        "remote_ip": target_ip,
+                        "encap_type": best["protocol"] if best["engine"] == "l2tpv3" else "ip",
+                        "et_protocol": best["protocol"] if best["engine"] == "easytier" else "wss",
+                    },
+                }
+            else:
+                recommended = {
+                    "engine": "easytier",
+                    "protocol": "wss",
+                    "label": "No passing transport detected",
+                    "avg_ms": None,
+                    "jitter_ms": None,
+                    "loss_pct": 100.0,
+                    "reason": "All probed protocols failed or timed out. Check firewall rules on both servers.",
+                    "prefill": None,
+                }
         else:
-            recommended = {
-                "engine": "easytier",
-                "protocol": "wss",
-                "label": "Remote Unreachable",
-                "avg_ms": None,
-                "jitter_ms": None,
-                "loss_pct": 100.0,
-                "reason": (
-                    f"Neither ICMP nor TCP ports (22/80/443/8080/{port}) responded from {target_ip}. "
-                    f"{diag_summary}"
-                ),
-                "prefill": None,
-            }
+            mode = "one_way"
+            for p in sorted({22, 80, 443, 8080, port}):
+                tcp_ports_checked.append(_probe_tcp_port_only(target_ip, p, timeout_sec=1.2))
+
+            open_ports = [x for x in tcp_ports_checked if x["open"]]
+            err_low = (hello_err or "").lower()
+            if "mismatch" in err_low:
+                diag_summary = f"Probe token mismatch on :{port}. Make sure Shared Token matches on both servers."
+            elif "refused" in err_low:
+                diag_summary = (
+                    f"Port :{port} refused connection — Probe Listener is not running on {target_ip}:{port} "
+                    f"(or listening on a different port)."
+                )
+            elif "timed out" in err_low or "timeout" in err_low:
+                open_hint = (
+                    f" (Open TCP ports detected: {', '.join(':' + str(x['port']) for x in open_ports)})"
+                    if open_ports
+                    else ""
+                )
+                diag_summary = (
+                    f"Probe port :{port} timed out — blocked by firewall / Cloud Security Group on {target_ip}.{open_hint} "
+                    f"Allow TCP/UDP {port} (and IP Proto 115) on the remote server, or set Listen Port & Probe Port to an open port."
+                )
+            else:
+                diag_summary = f"Remote probe listener unreachable on :{port} ({hello_err or 'no response'})."
+
+            for row_id, eng, proto, label in [
+                ("l2tpv3_ip", "l2tpv3", "ip", "L2TPv3 (IP Direct · Proto 115)"),
+                ("l2tpv3_udp", "l2tpv3", "udp", "L2TPv3 (UDP Encap)"),
+                ("easytier_wss", "easytier", "wss", "EasyTier (WSS · TLS WebSocket)"),
+                ("easytier_tcp", "easytier", "tcp", "EasyTier (TCP)"),
+                ("easytier_udp", "easytier", "udp", "EasyTier (UDP)"),
+                ("easytier_ws", "easytier", "ws", "EasyTier (WS · WebSocket)"),
+                ("easytier_wg", "easytier", "wg", "EasyTier (WG · WireGuard UDP)"),
+            ]:
+                results.append({
+                    "id": row_id,
+                    "engine": eng,
+                    "protocol": proto,
+                    "label": label,
+                    "status": "untested",
+                    "note": diag_summary,
+                    "reachable": False,
+                    "sent": 0,
+                    "received": 0,
+                    "loss_pct": None,
+                    "avg_ms": None,
+                    "min_ms": None,
+                    "max_ms": None,
+                    "jitter_ms": None,
+                })
+
+            icmp = icmp_future.result()
+            if icmp["reachable"] or open_ports:
+                best_tcp = min(open_ports, key=lambda x: x["latency_ms"] or 9999.0) if open_ports else None
+                if icmp["reachable"]:
+                    lat_hint = f"ICMP {icmp['avg_ms']} ms ({icmp['loss_pct']}% loss)"
+                elif best_tcp is not None:
+                    lat_hint = f"TCP :{best_tcp['port']} open ({best_tcp['latency_ms']} ms)"
+                else:
+                    lat_hint = "Reachable"
+                recommended = {
+                    "engine": "easytier",
+                    "protocol": "wss",
+                    "label": "EasyTier (WSS) — Preliminary",
+                    "avg_ms": icmp["avg_ms"] if icmp["reachable"] else (best_tcp["latency_ms"] if best_tcp else None),
+                    "jitter_ms": icmp["jitter_ms"],
+                    "loss_pct": icmp["loss_pct"] if icmp["reachable"] else 0.0,
+                    "reason": f"One-way check passed ({lat_hint}). {diag_summary}",
+                    "prefill": {
+                        "mode": "easytier",
+                        "remote_ip": target_ip,
+                        "encap_type": "udp",
+                        "et_protocol": "wss",
+                    },
+                }
+            else:
+                recommended = {
+                    "engine": "easytier",
+                    "protocol": "wss",
+                    "label": "Remote Unreachable",
+                    "avg_ms": None,
+                    "jitter_ms": None,
+                    "loss_pct": 100.0,
+                    "reason": (
+                        f"Neither ICMP nor TCP ports (22/80/443/8080/{port}) responded from {target_ip}. "
+                        f"{diag_summary}"
+                    ),
+                    "prefill": None,
+                }
+
+        if icmp is None:
+            icmp = icmp_future.result()
+    finally:
+        icmp_pool.shutdown(wait=True)
 
     return {
         "target": target,
