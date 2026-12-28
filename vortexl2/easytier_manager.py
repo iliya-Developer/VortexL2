@@ -36,6 +36,26 @@ def _format_peer_url(peer_ip: str, port: int, protocol: str = "tcp") -> str:
         return f"{proto}://{ip_str}:{port}"
 
 
+def _normalize_peer_entry(entry: str, default_port: int, default_proto: str = "tcp") -> str:
+    """Normalize a peer/relay entry (full URL, host:port, or bare IP) into an EasyTier URL."""
+    val = entry.strip()
+    if not val:
+        return ""
+    if "://" in val:
+        return val
+    proto = default_proto if default_proto in VALID_EASYTIER_PROTOCOLS else "tcp"
+    # Check if bare IP (IPv4 or IPv6 without port)
+    try:
+        ipaddress.ip_address(val)
+        return _format_peer_url(val, default_port, proto)
+    except ValueError:
+        pass
+    # Already has :port (e.g. 1.2.3.4:2070 or [::1]:2070 or host:2070)
+    if ":" in val:
+        return f"{proto}://{val}"
+    return f"{proto}://{val}:{default_port}"
+
+
 class EasyTierConfig:
     """Configuration for an EasyTier tunnel."""
 
@@ -44,6 +64,8 @@ class EasyTierConfig:
         "tunnel_type": "easytier",
         "local_ip": "10.155.155.1",
         "peer_ip": None,
+        "backup_peers": [],
+        "external_node": None,
         "port": 2070,
         "rpc_port": 15888,
         "protocol": "tcp",
@@ -127,6 +149,25 @@ class EasyTierConfig:
     @peer_ip.setter
     def peer_ip(self, value: str) -> None:
         self._config["peer_ip"] = value
+        self._save()
+
+    @property
+    def backup_peers(self) -> List[str]:
+        return [str(p).strip() for p in (self._config.get("backup_peers") or []) if str(p).strip()]
+
+    @backup_peers.setter
+    def backup_peers(self, value: List[str]) -> None:
+        self._config["backup_peers"] = [str(p).strip() for p in value if str(p).strip()]
+        self._save()
+
+    @property
+    def external_node(self) -> Optional[str]:
+        val = self._config.get("external_node")
+        return str(val).strip() if val else None
+
+    @external_node.setter
+    def external_node(self, value: Optional[str]) -> None:
+        self._config["external_node"] = str(value).strip() if value and str(value).strip() else None
         self._save()
 
     @property
@@ -317,9 +358,22 @@ class EasyTierConfig:
             args.append("--latency-first")
         if self.mtu is not None:
             args.extend(["--mtu", str(self.mtu)])
+        if self.external_node:
+            ext_url = _normalize_peer_entry(self.external_node, self.port, proto)
+            if ext_url:
+                args.extend(["-e", ext_url])
 
+        peer_urls: List[str] = []
         if self.peer_ip:
-            args.extend(["--peers", _format_peer_url(self.peer_ip, self.port, proto)])
+            peer_urls.append(_format_peer_url(self.peer_ip, self.port, proto))
+        for bp in self.backup_peers:
+            bp_url = _normalize_peer_entry(bp, self.port, proto)
+            if bp_url and bp_url not in peer_urls:
+                peer_urls.append(bp_url)
+
+        if peer_urls:
+            args.append("--peers")
+            args.extend(peer_urls)
 
         return args
 

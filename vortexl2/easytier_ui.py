@@ -78,13 +78,14 @@ def show_easytier_main_menu() -> str:
         ("3", "Edit Tunnel"),
         ("4", "Delete Tunnel"),
         ("5", "List Tunnels"),
-        ("6", "Restart Tunnel"),
-        ("7", "Port Forwards (TCP/UDP)"),
-        ("8", "Tunnel Auto-Restart (Cron)"),
-        ("9", "Health & Watchdog"),
-        ("10", "DNS Manager"),
-        ("11", "Switch Mode (L2TPv3 ↔ EasyTier)"),
-        ("12", "View Logs"),
+        ("6", "Live Monitor (Real-Time)"),
+        ("7", "Restart Tunnel"),
+        ("8", "Port Forwards (TCP/UDP)"),
+        ("9", "Tunnel Auto-Restart (Cron)"),
+        ("10", "Health & Watchdog"),
+        ("11", "DNS Manager"),
+        ("12", "Switch Mode (L2TPv3 ↔ EasyTier)"),
+        ("13", "View Logs"),
         ("0", "Exit"),
     ]
 
@@ -126,13 +127,21 @@ def show_easytier_tunnel_list(manager: EasyTierConfigManager):
         enc_label = "[yellow]OFF[/]" if config.disable_encryption else "[green]ON[/]"
         rx, tx = get_interface_traffic(config.interface_name)
         traffic_str = f"{format_bytes(rx)} / {format_bytes(tx)}" if (rx or tx) else "-"
+        peer_display = config.peer_ip or "-"
+        extras = []
+        if config.backup_peers:
+            extras.append(f"+{len(config.backup_peers)}bk")
+        if config.external_node:
+            extras.append("relay")
+        if extras:
+            peer_display = f"{peer_display} [dim]({','.join(extras)})[/]"
 
         table.add_row(
             str(i),
             config.name,
             config.interface_name,
             config.local_ip or "-",
-            config.peer_ip or "-",
+            peer_display,
             f"{config.protocol.upper()}:{config.port}",
             enc_label,
             traffic_str,
@@ -291,6 +300,14 @@ def prompt_easytier_config(config: EasyTierConfig, side: str) -> bool:
     )
     config._config["latency_first"] = latency_first
 
+    console.print("\n[dim]Optional backup peers (comma-separated IPs or URLs, e.g. 1.2.3.4, wss://relay.site:2070)[/]")
+    bp_raw = Prompt.ask("[bold yellow]Backup Peers (blank for none)[/]", default=", ".join(config.backup_peers))
+    config._config["backup_peers"] = [p.strip() for p in bp_raw.split(",") if p.strip()]
+
+    console.print("\n[dim]Optional shared/relay node (-e), e.g. tcp://public.easytier.top:11010 or IP:port[/]")
+    ext_raw = Prompt.ask("[bold yellow]Relay / External Node (blank for none)[/]", default=config.external_node or "")
+    config._config["external_node"] = ext_raw.strip() or None
+
     if side == "IRAN":
         console.print("\n[dim]IP to forward ports to (usually the Kharej tunnel IP)[/]")
         remote_forward = _prompt_ip("[bold yellow]Remote Forward IP[/]", default=default_remote_fwd, required=True)
@@ -359,6 +376,15 @@ def prompt_edit_easytier_config(config: EasyTierConfig) -> bool:
     if not remote_fwd:
         return False
 
+    bp_raw = Prompt.ask(
+        "[bold yellow]Backup Peers (comma-separated IPs/URLs, blank for none)[/]",
+        default=", ".join(config.backup_peers),
+    )
+    ext_raw = Prompt.ask(
+        "[bold yellow]Relay / External Node (-e, blank for none)[/]",
+        default=config.external_node or "",
+    )
+
     config._config["local_ip"] = local_ip
     config._config["peer_ip"] = peer_ip
     config._config["protocol"] = proto
@@ -369,6 +395,8 @@ def prompt_edit_easytier_config(config: EasyTierConfig) -> bool:
     config._config["latency_first"] = latency_first
     config._config["mtu"] = mtu_val
     config._config["remote_forward_ip"] = remote_fwd
+    config._config["backup_peers"] = [p.strip() for p in bp_raw.split(",") if p.strip()]
+    config._config["external_node"] = ext_raw.strip() or None
     config.save()
 
     console.print("\n[green]✓ Configuration updated![/]")
