@@ -822,14 +822,14 @@ class PaqetManager:
 Description=VortexL2 Paqet Tunnel - {self.config.name} ({self.config.role})
 After=network.target network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart={cmd}
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 [Install]
 WantedBy=multi-user.target

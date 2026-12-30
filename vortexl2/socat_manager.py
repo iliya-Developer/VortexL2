@@ -102,14 +102,14 @@ class SocatManager:
         service_content = f"""[Unit]
 Description=VortexL2 Socat {proto.upper()} Port Forward {local_port}
 After=network.target
-{wants_line}
+{wants_line}StartLimitIntervalSec=60
+StartLimitBurst=5
+
 [Service]
 Type=simple
 ExecStart={socat_cmd}
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=60
-StartLimitBurst=5
 StandardOutput=journal
 StandardError=journal
 

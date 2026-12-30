@@ -1138,3 +1138,42 @@ def test_paqet_config_isolation_yaml_parsers_and_api(isolated_dirs, monkeypatch)
         r_del = client.delete("/api/tunnels/paqet/api-pq")
         assert r_del.status_code == 200
         assert pm.get_tunnel("api-pq") is None
+
+
+def test_systemd_start_limit_directives_in_unit_section(isolated_dirs, tmp_path, monkeypatch):
+    import vortexl2.easytier_manager as et_mod
+    import vortexl2.paqet_manager as pq_mod
+    import vortexl2.socat_manager as socat_mod
+
+    # Check Paqet unit generation
+    pq = pq_mod.PaqetConfig("unit-pq", auto_save=False)
+    pq._config.update({"role": "server", "port": 9999, "kcp_key": "k", "interface": "eth0", "local_ip": "1.2.3.4", "router_mac": "aa:bb:cc:dd:ee:ff"})
+    pq_mgr = pq_mod.PaqetManager(pq)
+    unit_file = tmp_path / "pq.service"
+    real_path = pq_mod.Path
+
+    class FakePath:
+        def __new__(cls, p):
+            if str(p).startswith("/etc/systemd/system/"):
+                return unit_file
+            return real_path(p)
+
+    monkeypatch.setattr(pq_mod, "Path", FakePath)
+    monkeypatch.setattr(pq_mgr, "_run_command", lambda *a, **kw: (True, "", ""))
+    ok, _ = pq_mgr._create_service_file()
+    assert ok
+    text = unit_file.read_text()
+    unit_sec, rest = text.split("[Service]", 1)
+    assert "StartLimitIntervalSec=60" in unit_sec and "StartLimitBurst=5" in unit_sec
+    assert "StartLimitIntervalSec" not in rest and "StartLimitBurst" not in rest
+
+    # Also verify source templates in easytier_manager and socat_manager do not place StartLimit under [Service]
+    for mod in (et_mod, socat_mod):
+        mod_file = getattr(mod, "__file__", None)
+        assert mod_file is not None
+        src = Path(mod_file).read_text()
+        assert "[Service]" in src
+        for block in src.split("[Unit]")[1:]:
+            u_part, s_part = block.split("[Service]", 1)
+            assert "StartLimitIntervalSec" in u_part
+            assert "StartLimitIntervalSec" not in s_part.split("[Install]", 1)[0]
