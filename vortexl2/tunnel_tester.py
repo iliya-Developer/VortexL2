@@ -2817,3 +2817,388 @@ def run_tunnel_test(
         "results": results,
         "recommended": recommended,
     }
+
+
+def _hp_udp_worker(
+    target_ip: str,
+    port: int,
+    token: str,
+    duration_sec: float,
+    local_port: Optional[int] = None,
+) -> Dict[str, Any]:
+    lport = int(local_port) if local_port else port
+    """Simultaneous bidirectional UDP hole-punch worker bound to `port`."""
+    prefix = f"VXHP1:{token}:".encode("utf-8")
+    ping_prefix = prefix + b"PING:"
+    ok_prefix = prefix + b"OK:"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+    try:
+        sock.bind(("0.0.0.0", lport))
+    except OSError as exc:
+        sock.close()
+        res = _summarize_rtts([], 0)
+        res["status"] = "skipped"
+        res["note"] = f"UDP port {lport} busy: {exc}"
+        return {
+            "id": "udp_hp",
+            "engine": "easytier",
+            "protocol": "udp",
+            "label": "UDP Hole-Punch (P2P)",
+            **res,
+        }
+
+    sock.settimeout(0.1)
+    send_times: Dict[int, float] = {}
+    seen: set[int] = set()
+    rtts: List[float] = []
+    inbound_pings = 0
+    seq = 0
+    start_ts = time.perf_counter()
+    deadline = start_ts + duration_sec
+    next_send = start_ts
+
+    try:
+        while time.perf_counter() < deadline:
+            now = time.perf_counter()
+            if now >= next_send:
+                send_times[seq] = now
+                try:
+                    sock.sendto(ping_prefix + str(seq).encode("ascii"), (target_ip, port))
+                except OSError:
+                    pass
+                seq += 1
+                next_send = now + 0.1
+            try:
+                data, addr = sock.recvfrom(2048)
+                if addr[0] != target_ip:
+                    continue
+                if data.startswith(ping_prefix):
+                    inbound_pings += 1
+                    rseq = data[len(ping_prefix):]
+                    sock.sendto(ok_prefix + rseq, addr)
+                elif data.startswith(ok_prefix):
+                    try:
+                        rseq_i = int(data[len(ok_prefix):].decode("ascii", errors="ignore"))
+                    except ValueError:
+                        continue
+                    if rseq_i in send_times and rseq_i not in seen:
+                        seen.add(rseq_i)
+                        rtts.append((time.perf_counter() - send_times[rseq_i]) * 1000.0)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+        # Brief drain window
+        drain_end = time.perf_counter() + 0.35
+        while time.perf_counter() < drain_end:
+            sock.settimeout(max(0.05, drain_end - time.perf_counter()))
+            try:
+                data, addr = sock.recvfrom(2048)
+                if addr[0] != target_ip:
+                    continue
+                if data.startswith(ping_prefix):
+                    inbound_pings += 1
+                    sock.sendto(ok_prefix + data[len(ping_prefix):], addr)
+                elif data.startswith(ok_prefix):
+                    rseq_i = int(data[len(ok_prefix):].decode("ascii", errors="ignore"))
+                    if rseq_i in send_times and rseq_i not in seen:
+                        seen.add(rseq_i)
+                        rtts.append((time.perf_counter() - send_times[rseq_i]) * 1000.0)
+            except (socket.timeout, ValueError, OSError):
+                break
+    finally:
+        sock.close()
+
+    res = _summarize_rtts(rtts, max(1, seq))
+    if res["reachable"]:
+        res["status"] = "pass"
+        res["note"] = f"UDP hole-punch succeeded ({len(rtts)}/{seq} replies, {inbound_pings} peer pings)"
+    elif inbound_pings > 0:
+        res["status"] = "blocked"
+        res["note"] = f"Received {inbound_pings} peer pings, but return replies timed out"
+    else:
+        res["status"] = "blocked"
+        res["note"] = "No UDP hole-punch replies received"
+    return {
+        "id": "udp_hp",
+        "engine": "easytier",
+        "protocol": "udp",
+        "label": "UDP Hole-Punch (P2P)",
+        **res,
+    }
+
+
+def _hp_paqet_raw_worker(
+    target_ip: str,
+    port: int,
+    token: str,
+    duration_sec: float,
+    local_port: Optional[int] = None,
+) -> Dict[str, Any]:
+    lport = int(local_port) if local_port else port
+    """Simultaneous bidirectional raw TCP PSH+ACK hole-punch worker (Paqet wire pattern)."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+    except PermissionError:
+        res = _summarize_rtts([], 0)
+        res["status"] = "skipped"
+        res["note"] = "Requires root / CAP_NET_RAW for raw TCP PSH+ACK hole-punch"
+        return {
+            "id": "paqet_hp",
+            "engine": "paqet",
+            "protocol": "raw-tcp",
+            "label": "Paqet Raw TCP Hole-Punch (PSH+ACK)",
+            **res,
+        }
+    except Exception as exc:
+        res = _summarize_rtts([], 0)
+        res["status"] = "skipped"
+        res["note"] = str(exc)
+        return {
+            "id": "paqet_hp",
+            "engine": "paqet",
+            "protocol": "raw-tcp",
+            "label": "Paqet Raw TCP Hole-Punch (PSH+ACK)",
+            **res,
+        }
+
+    src_ip = _get_local_ipv4_for_target(target_ip)
+    ping_prefix = RAW_PAQET_PREFIX + f"{token}:HP:".encode("utf-8")
+    ok_prefix = RAW_PAQET_PREFIX + f"{token}:HP_OK:".encode("utf-8")
+    send_times: Dict[int, float] = {}
+    seen: set[int] = set()
+    rtts: List[float] = []
+    inbound_pings = 0
+    seq = 0
+    start_ts = time.perf_counter()
+    deadline = start_ts + duration_sec
+    next_send = start_ts
+
+    def _send(payload: bytes, seq_num: int) -> None:
+        seg = _build_tcp_pa_segment(src_ip, target_ip, lport, port, payload, seq=seq_num + 1)
+        sock.sendto(seg, (target_ip, 0))
+
+    try:
+        sock.settimeout(0.1)
+        while time.perf_counter() < deadline:
+            now = time.perf_counter()
+            if now >= next_send:
+                send_times[seq] = now
+                try:
+                    _send(ping_prefix + str(seq).encode("ascii"), seq)
+                except OSError:
+                    pass
+                seq += 1
+                next_send = now + 0.1
+            try:
+                data, addr = sock.recvfrom(4096)
+                if addr[0] != target_ip:
+                    continue
+                parsed = _parse_ipv4_tcp_packet(data)
+                if parsed is None:
+                    continue
+                sp, dp, _fl, pay = parsed
+                if sp != port or dp != lport:
+                    continue
+                if pay.startswith(ping_prefix):
+                    inbound_pings += 1
+                    rseq = pay[len(ping_prefix):]
+                    _send(ok_prefix + rseq, inbound_pings)
+                elif pay.startswith(ok_prefix):
+                    try:
+                        rseq_i = int(pay[len(ok_prefix):].decode("ascii", errors="ignore"))
+                    except ValueError:
+                        continue
+                    if rseq_i in send_times and rseq_i not in seen:
+                        seen.add(rseq_i)
+                        rtts.append((time.perf_counter() - send_times[rseq_i]) * 1000.0)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+        drain_end = time.perf_counter() + 0.35
+        while time.perf_counter() < drain_end:
+            sock.settimeout(max(0.05, drain_end - time.perf_counter()))
+            try:
+                data, addr = sock.recvfrom(4096)
+                if addr[0] != target_ip:
+                    continue
+                parsed = _parse_ipv4_tcp_packet(data)
+                if parsed is None:
+                    continue
+                sp, dp, _fl, pay = parsed
+                if sp != port or dp != lport:
+                    continue
+                if pay.startswith(ping_prefix):
+                    inbound_pings += 1
+                    _send(ok_prefix + pay[len(ping_prefix):], inbound_pings)
+                elif pay.startswith(ok_prefix):
+                    rseq_i = int(pay[len(ok_prefix):].decode("ascii", errors="ignore"))
+                    if rseq_i in send_times and rseq_i not in seen:
+                        seen.add(rseq_i)
+                        rtts.append((time.perf_counter() - send_times[rseq_i]) * 1000.0)
+            except (socket.timeout, ValueError, OSError):
+                break
+    finally:
+        sock.close()
+
+    res = _summarize_rtts(rtts, max(1, seq))
+    if res["reachable"]:
+        res["status"] = "pass"
+        res["note"] = f"Raw TCP PSH+ACK hole-punch succeeded ({len(rtts)}/{seq} replies, {inbound_pings} peer pings)"
+    elif inbound_pings > 0:
+        res["status"] = "blocked"
+        res["note"] = f"Received {inbound_pings} peer pings, but return replies timed out"
+    else:
+        res["status"] = "blocked"
+        res["note"] = "No raw TCP PSH+ACK hole-punch replies received"
+    return {
+        "id": "paqet_hp",
+        "engine": "paqet",
+        "protocol": "raw-tcp",
+        "label": "Paqet Raw TCP Hole-Punch (PSH+ACK)",
+        **res,
+    }
+
+
+def _hp_tcp_worker(
+    target_ip: str,
+    port: int,
+    token: str,
+    duration_sec: float,
+    local_port: Optional[int] = None,
+) -> Dict[str, Any]:
+    lport = int(local_port) if local_port else port
+    """Bidirectional TCP listener + outbound connect probe run simultaneously by both peers."""
+    msg = f"VXTCPHP1:{token}:PING\n".encode("utf-8")
+    ok_msg = f"VXTCPHP1:{token}:OK\n".encode("utf-8")
+    stop = threading.Event()
+    rtts: List[float] = []
+    sent = 0
+    inbound_ok = 0
+    lock = threading.Lock()
+
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_bound = False
+    try:
+        srv_sock.bind(("0.0.0.0", lport))
+        srv_sock.listen(16)
+        srv_sock.settimeout(0.2)
+        srv_bound = True
+    except OSError:
+        srv_sock.close()
+
+    def _accept_loop() -> None:
+        nonlocal inbound_ok
+        while not stop.is_set() and srv_bound:
+            try:
+                conn, addr = srv_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(0.8)
+                data = conn.recv(128)
+                if addr[0] == target_ip and data.startswith(f"VXTCPHP1:{token}:PING".encode("utf-8")):
+                    conn.sendall(ok_msg)
+                    with lock:
+                        inbound_ok += 1
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    th = threading.Thread(target=_accept_loop, daemon=True)
+    if srv_bound:
+        th.start()
+
+    deadline = time.perf_counter() + duration_sec
+    try:
+        while time.perf_counter() < deadline:
+            sent += 1
+            t0 = time.perf_counter()
+            try:
+                with socket.create_connection((target_ip, port), timeout=min(0.6, max(0.15, deadline - time.perf_counter()))) as cs:
+                    cs.settimeout(0.6)
+                    cs.sendall(msg)
+                    resp = cs.recv(128)
+                    if resp.startswith(f"VXTCPHP1:{token}:OK".encode("utf-8")):
+                        with lock:
+                            rtts.append((time.perf_counter() - t0) * 1000.0)
+            except OSError:
+                pass
+            if len(rtts) >= 5:
+                break
+            time.sleep(0.12)
+    finally:
+        stop.set()
+        if srv_bound:
+            try:
+                srv_sock.close()
+            except OSError:
+                pass
+            th.join(timeout=0.8)
+
+    res = _summarize_rtts(rtts, max(1, sent))
+    if res["reachable"]:
+        res["status"] = "pass"
+        res["note"] = f"TCP bidirectional connect succeeded ({len(rtts)}/{sent} ok, {inbound_ok} inbound)"
+    elif inbound_ok > 0:
+        res["status"] = "pass"
+        res["reachable"] = True
+        res["note"] = f"Peer connected inbound ({inbound_ok} ok) — use Reverse / Listener-Only TCP"
+    else:
+        res["status"] = "blocked"
+        res["note"] = "No TCP connection succeeded in either direction during hole-punch window"
+    return {
+        "id": "tcp_hp",
+        "engine": "easytier",
+        "protocol": "tcp",
+        "label": "TCP Simultaneous / Reverse",
+        **res,
+    }
+
+
+def run_hole_punch_probe(
+    target: str,
+    port: int = DEFAULT_PROBE_PORT,
+    token: str = DEFAULT_PROBE_TOKEN,
+    duration_sec: float = 3.0,
+    local_port: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Run simultaneous UDP, Paqet Raw TCP (PSH+ACK), and TCP hole-punch probes."""
+    target_ip, err = _resolve_target_ip(target)
+    if not target_ip:
+        raise ValueError(err or "Invalid target")
+
+    port = max(1, min(65535, int(port)))
+    lport = max(1, min(65535, int(local_port))) if local_port else port
+    token = (token or DEFAULT_PROBE_TOKEN).strip() or DEFAULT_PROBE_TOKEN
+    dur = max(0.4, min(10.0, float(duration_sec)))
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_udp = pool.submit(_hp_udp_worker, target_ip, port, token, dur, lport)
+        f_pq = pool.submit(_hp_paqet_raw_worker, target_ip, port, token, dur, lport)
+        f_tcp = pool.submit(_hp_tcp_worker, target_ip, port, token, dur, lport)
+        results = [f_udp.result(), f_pq.result(), f_tcp.result()]
+
+    passed = [r for r in results if r["status"] == "pass"]
+    return {
+        "target": target,
+        "target_ip": target_ip,
+        "port": port,
+        "duration_sec": dur,
+        "passed_count": len(passed),
+        "results": results,
+    }

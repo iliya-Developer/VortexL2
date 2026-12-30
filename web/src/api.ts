@@ -105,6 +105,38 @@ export interface TunnelTestRow {
   throughput_mbps?: number | null;
 }
 
+export interface HolePunchRow {
+  id: string;
+  engine: TunnelEngine;
+  protocol: string;
+  label: string;
+  status: "pass" | "blocked" | "skipped";
+  note: string;
+  reachable: boolean;
+  sent: number;
+  received: number;
+  loss_pct: number | null;
+  avg_ms: number | null;
+  jitter_ms: number | null;
+}
+
+export interface HolePunchReport {
+  target: string;
+  target_ip: string;
+  port: number;
+  duration_sec: number;
+  passed_count: number;
+  results: HolePunchRow[];
+}
+
+export interface RemotePanelConn {
+  url: string;
+  baseUrl: string;
+  token: string;
+  host: string;
+  username: string;
+}
+
 export interface TunnelTestReport {
   target: string;
   target_ip: string;
@@ -148,6 +180,73 @@ export interface TunnelTestReport {
     } | null;
   };
 }
+
+export function normalizeRemotePanelUrl(rawUrl: string): { baseUrl: string; host: string } {
+  let clean = rawUrl.trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(clean)) {
+    clean = `http://${clean}`;
+  }
+  const u = new URL(clean);
+  return { baseUrl: `${u.origin}${u.pathname.replace(/\/+$/, "")}`, host: u.hostname };
+}
+
+async function remoteApiFetch<T>(
+  baseUrl: string,
+  path: string,
+  token?: string,
+  init?: RequestInit
+): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(`${baseUrl}${path}`, {
+    credentials: "omit",
+    ...init,
+    headers,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const remoteApi = {
+  login: (baseUrl: string, username: string, password: string) =>
+    remoteApiFetch<{ ok: boolean; username: string; token: string }>(baseUrl, "/api/auth/login", undefined, {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  checkAuth: (baseUrl: string, token: string) =>
+    remoteApiFetch<{ authenticated: boolean; username?: string }>(baseUrl, "/api/auth/me", token),
+  overview: (baseUrl: string, token: string) =>
+    remoteApiFetch<OverviewResponse>(baseUrl, "/api/overview", token),
+  setListener: (baseUrl: string, token: string, action: "start" | "stop", port: number, probeToken: string) =>
+    remoteApiFetch<ProbeListenerStatus>(baseUrl, "/api/tester/listener", token, {
+      method: "POST",
+      body: JSON.stringify({ action, port, token: probeToken }),
+    }),
+  runTest: (
+    baseUrl: string,
+    token: string,
+    payload: { target_ip: string; port: number; token: string; count: number; speed_test: boolean }
+  ) =>
+    remoteApiFetch<TunnelTestReport>(baseUrl, "/api/tester/run", token, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  holePunch: (
+    baseUrl: string,
+    token: string,
+    payload: { target_ip: string; port: number; token: string; duration_sec: number }
+  ) =>
+    remoteApiFetch<HolePunchReport>(baseUrl, "/api/tester/hole-punch", token, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+};
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {

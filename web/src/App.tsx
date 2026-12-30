@@ -41,6 +41,7 @@ import { HudBackdrop } from "./components/HudBackdrop";
 import { LiveTopologyMap } from "./components/LiveTopologyMap";
 import { RadialGauge } from "./components/RadialGauge";
 import { ThroughputChart, TrafficPoint } from "./components/ThroughputChart";
+import { BridgeTesterCard } from "./components/BridgeTesterCard";
 import { TunnelModal, TunnelPrefill } from "./components/TunnelModal";
 
 type NavTab = "overview" | "tunnels" | "forwards" | "dns" | "tester" | "system" | "logs";
@@ -1250,7 +1251,15 @@ export function App() {
                                     {tun.peers.map((p: any, idx: number) => (
                                       <tr key={idx}>
                                         <td><span className="mono">{p.ipv4}</span></td>
-                                        <td><span className="mono">{p.cost}</span></td>
+                                        <td>
+                                          {(() => {
+                                            const c = String(p.cost || "").toLowerCase();
+                                            if (c === "p2p") return <span className="pill pill-positive mono" style={{ height: 19, fontSize: 10 }}>P2P</span>;
+                                            if (c.includes("relay")) return <span className="pill pill-warning mono" style={{ height: 19, fontSize: 10 }}>RELAY</span>;
+                                            if (c === "local") return <span className="pill pill-neutral mono" style={{ height: 19, fontSize: 10 }}>LOCAL</span>;
+                                            return <span className="mono">{p.cost}</span>;
+                                          })()}
+                                        </td>
                                         <td className="num-col"><span className="num">{p.latency || "-"}</span></td>
                                         <td className="num-col"><span className="num">{p.loss || "-"}</span></td>
                                       </tr>
@@ -1616,6 +1625,14 @@ export function App() {
                 </div>
               </div>
 
+              <BridgeTesterCard
+                localPublicIp={overview?.local_public_ip || null}
+                defaultPort={testerPort}
+                defaultToken={testerToken}
+                onCreatePrefill={(prefill: TunnelPrefill) => openCreateWithPrefill(prefill)}
+                onToast={pushToast}
+              />
+
               <div className="grid grid-2 grid-start">
                 <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1632,6 +1649,24 @@ export function App() {
                         placeholder="5.6.7.8"
                         required
                       />
+                      {(overview?.tunnels || []).filter((x) => x.running && x.type !== "paqet" && x.remote_ip && x.remote_ip !== "-").length > 0 && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6, alignItems: "center" }}>
+                          <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>Active tunnel:</span>
+                          {(overview?.tunnels || [])
+                            .filter((x) => x.running && x.type !== "paqet" && x.remote_ip && x.remote_ip !== "-")
+                            .map((tun) => (
+                              <button
+                                key={tun.name}
+                                type="button"
+                                className="btn btn-sm mono"
+                                onClick={() => setTesterTarget(tun.remote_ip)}
+                                title={`Benchmark inside ${tun.name}`}
+                              >
+                                {tun.name}: {tun.remote_ip}
+                              </button>
+                            ))}
+                        </div>
+                      )}
                     </div>
                     <div className="grid grid-3">
                       <div className="field">

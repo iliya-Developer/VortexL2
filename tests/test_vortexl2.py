@@ -921,6 +921,56 @@ def test_tunnel_tester_paqet_hello_fallback(tmp_path):
         srv.stop()
 
 
+def test_hole_punch_probe_and_api(isolated_dirs, monkeypatch):
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi.testclient import TestClient
+    import vortexl2.tunnel_tester as tester_mod
+
+    conf_dir, _ = isolated_dirs
+    monkeypatch.setattr(web_mod, "CONFIG_DIR", conf_dir)
+    monkeypatch.setattr(web_mod, "WEB_CONFIG_FILE", conf_dir / "web_config.yaml")
+    web_mod.ensure_web_config(initial_password="hp-pass")
+
+    s1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s1.bind(("127.0.0.1", 0))
+    port1 = s1.getsockname()[1]
+    s1.close()
+
+    s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s2.bind(("127.0.0.1", 0))
+    port2 = s2.getsockname()[1]
+    s2.close()
+
+    # Exact 2-host simultaneous hole-punch across distinct ports (UDP + Paqet Raw TCP + TCP)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(tester_mod.run_hole_punch_probe, "127.0.0.1", port2, "hp-tok", 0.8, port1)
+        f2 = pool.submit(tester_mod.run_hole_punch_probe, "127.0.0.1", port1, "hp-tok", 0.8, port2)
+        r1 = f1.result()
+        r2 = f2.result()
+
+    by1 = {x["id"]: x for x in r1["results"]}
+    by2 = {x["id"]: x for x in r2["results"]}
+    assert by1["udp_hp"]["status"] == "pass", by1["udp_hp"]
+    assert by2["udp_hp"]["status"] == "pass", by2["udp_hp"]
+    assert by1["tcp_hp"]["status"] == "pass", by1["tcp_hp"]
+    assert by2["tcp_hp"]["status"] == "pass", by2["tcp_hp"]
+    if by1["paqet_hp"]["status"] != "skipped":
+        assert by1["paqet_hp"]["status"] == "pass", by1["paqet_hp"]
+        assert by2["paqet_hp"]["status"] == "pass", by2["paqet_hp"]
+
+    client = TestClient(web_mod.app)
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "hp-pass"}).status_code == 200
+    r_api = client.post("/api/tester/hole-punch", json={
+        "target_ip": "127.0.0.1",
+        "port": port2,
+        "token": "hp-tok",
+        "duration_sec": 0.4,
+    })
+    assert r_api.status_code == 200
+    assert len(r_api.json()["results"]) == 3
+
+
 def test_paqet_config_isolation_yaml_parsers_and_api(isolated_dirs, monkeypatch):
     from fastapi.testclient import TestClient
 

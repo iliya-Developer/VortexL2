@@ -87,6 +87,7 @@ from vortexl2.tunnel_tester import (
     DEFAULT_PROBE_PORT,
     DEFAULT_PROBE_TOKEN,
     get_probe_server_status,
+    run_hole_punch_probe,
     run_tunnel_test,
     start_probe_server,
     stop_probe_server,
@@ -532,6 +533,13 @@ class TunnelTestRequest(BaseModel):
     token: str = DEFAULT_PROBE_TOKEN
     count: int = Field(default=5, ge=2, le=1000)
     speed_test: bool = True
+
+
+class HolePunchRequest(BaseModel):
+    target_ip: str
+    port: int = Field(default=DEFAULT_PROBE_PORT, ge=1, le=65535)
+    token: str = DEFAULT_PROBE_TOKEN
+    duration_sec: float = Field(default=3.0, ge=0.4, le=10.0)
 
 
 class WebPortRequest(BaseModel):
@@ -1707,6 +1715,22 @@ async def api_tester_run(body: TunnelTestRequest, user: str = Depends(require_au
             raise HTTPException(status_code=400, detail=str(exc))
 
     return await asyncio.to_thread(_run)
+
+
+@app.post("/api/tester/hole-punch")
+async def api_tester_hole_punch(body: HolePunchRequest, user: str = Depends(require_auth)):
+    def _hp():
+        try:
+            return run_hole_punch_probe(
+                target=body.target_ip,
+                port=body.port,
+                token=body.token,
+                duration_sec=body.duration_sec,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    return await asyncio.to_thread(_hp)
 
 
 @app.get("/api/logs")
