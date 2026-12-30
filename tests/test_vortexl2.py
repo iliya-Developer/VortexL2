@@ -1028,7 +1028,8 @@ def test_paqet_config_isolation_yaml_parsers_and_api(isolated_dirs, monkeypatch)
     assert client_doc["socks5"] == [{"listen": "127.0.0.1:1080"}]
     assert client_doc["forward"] == [{"listen": "0.0.0.0:8443", "target": "127.0.0.1:443", "protocol": "tcp"}]
     assert client_doc["transport"]["protocol"] == "kcp"
-    assert client_doc["transport"]["kcp"]["key"] == "secret-key-123"
+    assert client_doc["transport"]["key"] == "secret-key-123"
+    assert "key" not in client_doc["transport"]["kcp"]
 
     srv = pq_mod.PaqetConfig("iso-srv", auto_save=False)
     srv._config.update({
@@ -1045,6 +1046,7 @@ def test_paqet_config_isolation_yaml_parsers_and_api(isolated_dirs, monkeypatch)
     assert srv_doc["role"] == "server"
     assert srv_doc["listen"]["addr"] == ":9999"
     assert srv_doc["network"]["ipv4"]["addr"] == "198.51.100.20:9999"
+    assert srv_doc["transport"]["key"] == "srv-key"
     assert srv_doc["transport"]["kcp"]["nodelay"] == 1
     assert srv_doc["transport"]["kcp"]["acknodelay"] is True
 

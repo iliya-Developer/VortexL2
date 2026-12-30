@@ -682,11 +682,9 @@ class PaqetConfig:
         return 1 <= self.port <= 65535
 
     def build_paqet_yaml(self) -> Dict[str, Any]:
-        """Build official hanselime/paqet YAML config dict."""
+        """Build official hanselime/paqet v1.0.0-alpha.22+ YAML config dict."""
         kcp_cfg: Dict[str, Any] = {
             "mode": self.kcp_mode,
-            "block": self.kcp_block,
-            "key": self.kcp_key,
             "mtu": self.mtu,
         }
         if self._config.get("rcvwnd"):
@@ -706,6 +704,7 @@ class PaqetConfig:
         transport: Dict[str, Any] = {
             "protocol": "kcp",
             "conn": self.conn,
+            "key": self.kcp_key,
             "kcp": kcp_cfg,
         }
 
