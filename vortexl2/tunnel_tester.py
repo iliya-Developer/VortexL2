@@ -2,8 +2,8 @@
 VortexL2 Tunnel Tester & Two-Way Protocol Probe
 
 Tests real end-to-end reachability, latency, jitter, packet loss, and
-throughput across L2TPv3 (IP proto 115 & UDP) and EasyTier transports
-(TCP, UDP, WS, WSS, WG) against a remote server.
+throughput across L2TPv3 (IP proto 115 & UDP), EasyTier transports
+(TCP, UDP, WS, WSS, WG), and Paqet (raw TCP PSH+ACK) against a remote server.
 
 Supports:
   1. Two-way mode: remote server runs VortexL2 Probe Listener
@@ -23,6 +23,7 @@ import shutil
 import socket
 import ssl
 import statistics
+import struct
 import subprocess
 import tempfile
 import threading
@@ -38,6 +39,78 @@ MIN_PROBE_COUNT = 2
 MAX_PROBE_COUNT = 1000
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 RAW_L2TP_PREFIX = b"\x00\x00\x00\x00VXL2IP1:"
+RAW_PAQET_PREFIX = b"VXPQT1:"
+
+
+def _get_local_ipv4_for_target(target_ip: str) -> str:
+    """Determine source IPv4 address used to reach target_ip (for TCP pseudo-header)."""
+    if target_ip.startswith("127."):
+        return "127.0.0.1"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((target_ip, 9))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+
+
+def _internet_checksum(data: bytes) -> int:
+    """Compute RFC 1071 16-bit one's complement checksum."""
+    if len(data) % 2 == 1:
+        data += b"\x00"
+    total = sum(int.from_bytes(data[i:i + 2], "big") for i in range(0, len(data), 2))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _build_tcp_pa_segment(
+    src_ip: str,
+    dst_ip: str,
+    src_port: int,
+    dst_port: int,
+    payload: bytes,
+    seq: int = 1,
+    ack: int = 1,
+    flags: int = 0x18,
+) -> bytes:
+    """Build a raw TCP segment (default flags 0x18 = PSH+ACK, matching Paqet)."""
+    tcp_hdr = struct.pack(
+        "!HHLLBBHHH",
+        src_port & 0xFFFF,
+        dst_port & 0xFFFF,
+        seq & 0xFFFFFFFF,
+        ack & 0xFFFFFFFF,
+        0x50,  # data offset = 5 (20 bytes)
+        flags & 0xFF,
+        65535,
+        0,
+        0,
+    )
+    segment = tcp_hdr + payload
+    pseudo = (
+        socket.inet_aton(src_ip)
+        + socket.inet_aton(dst_ip)
+        + struct.pack("!BBH", 0, socket.IPPROTO_TCP, len(segment))
+    )
+    csum = _internet_checksum(pseudo + segment)
+    return segment[:16] + struct.pack("!H", csum) + segment[18:]
+
+
+def _parse_ipv4_tcp_packet(data: bytes) -> Optional[Tuple[int, int, int, bytes]]:
+    """Parse an incoming IPv4+TCP raw packet into (src_port, dst_port, flags, payload)."""
+    if len(data) < 40 or (data[0] >> 4) != 4 or data[9] != 6:
+        return None
+    ihl = (data[0] & 0x0F) * 4
+    if ihl < 20 or len(data) < ihl + 20:
+        return None
+    tcp = data[ihl:]
+    data_off = (tcp[12] >> 4) * 4
+    if data_off < 20 or len(tcp) < data_off:
+        return None
+    src_port, dst_port = struct.unpack("!HH", tcp[0:4])
+    flags = tcp[13]
+    return src_port, dst_port, flags, tcp[data_off:]
 
 
 def _ensure_probe_tls_cert(cert_dir: Optional[Path] = None) -> Tuple[Optional[Path], Optional[Path], Optional[str]]:
@@ -182,9 +255,11 @@ class ProbeServer:
         self._tcp_sock: Optional[socket.socket] = None
         self._udp_sock: Optional[socket.socket] = None
         self._raw_sock: Optional[socket.socket] = None
+        self._raw_tcp_sock: Optional[socket.socket] = None
         self._ssl_ctx: Optional[ssl.SSLContext] = None
         self.running = False
         self.raw_ip_supported = False
+        self.raw_tcp_supported = False
         self.tls_supported = False
         self.last_error: Optional[str] = None
         self.firewall_note: Optional[str] = None
@@ -192,6 +267,7 @@ class ProbeServer:
         self.bound_port: int = self.port
         self._udp_up_runs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._raw_up_runs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._paqet_up_runs: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
 
     def _manage_ufw(self, port: int, allow: bool) -> Optional[str]:
         """If UFW is active and running as root, open/close TCP+UDP probe port."""
@@ -280,6 +356,21 @@ class ProbeServer:
             self._raw_sock = None
             self.raw_ip_supported = False
 
+        # Raw TCP (Paqet PSH+ACK probe) requires root/CAP_NET_RAW
+        try:
+            raw_tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+            for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                try:
+                    raw_tcp_sock.setsockopt(socket.SOL_SOCKET, opt, 2 * 1024 * 1024)
+                except OSError:
+                    pass
+            raw_tcp_sock.settimeout(0.5)
+            self._raw_tcp_sock = raw_tcp_sock
+            self.raw_tcp_supported = True
+        except Exception:
+            self._raw_tcp_sock = None
+            self.raw_tcp_supported = False
+
         self.running = True
         self._threads = [
             threading.Thread(target=self._tcp_accept_loop, name="vortex-probe-tcp", daemon=True),
@@ -288,6 +379,10 @@ class ProbeServer:
         if self._raw_sock is not None:
             self._threads.append(
                 threading.Thread(target=self._raw_ip_loop, name="vortex-probe-raw115", daemon=True)
+            )
+        if self._raw_tcp_sock is not None:
+            self._threads.append(
+                threading.Thread(target=self._raw_paqet_loop, name="vortex-probe-paqet", daemon=True)
             )
         for th in self._threads:
             th.start()
@@ -301,6 +396,8 @@ class ProbeServer:
             caps.append("WSS")
         if self.raw_ip_supported:
             caps.append("L2TPv3-IP(115)")
+        if self.raw_tcp_supported:
+            caps.append("Paqet-TCP(PA)")
         return True, f"Probe listener active on :{self.bound_port} ({', '.join(caps)})"
 
     def stop(self) -> None:
@@ -309,7 +406,7 @@ class ProbeServer:
         if self._ufw_opened_port is not None:
             self._manage_ufw(self._ufw_opened_port, allow=False)
         self.firewall_note = None
-        for sock in (self._tcp_sock, self._udp_sock, self._raw_sock):
+        for sock in (self._tcp_sock, self._udp_sock, self._raw_sock, self._raw_tcp_sock):
             if sock is not None:
                 try:
                     sock.close()
@@ -318,6 +415,7 @@ class ProbeServer:
         self._tcp_sock = None
         self._udp_sock = None
         self._raw_sock = None
+        self._raw_tcp_sock = None
         for th in self._threads:
             th.join(timeout=1.2)
         self._threads = []
@@ -328,6 +426,7 @@ class ProbeServer:
             "port": self.bound_port if self.running else self.port,
             "token": self.token,
             "raw_ip_supported": self.raw_ip_supported,
+            "raw_tcp_supported": self.raw_tcp_supported,
             "tls_supported": self.tls_supported,
             "firewall_note": self.firewall_note,
             "error": self.last_error,
@@ -459,7 +558,7 @@ class ProbeServer:
                         continue
                     cmd = parts[2]
                     if cmd == "HELLO":
-                        caps = f"raw115={int(self.raw_ip_supported)},tls={int(self.tls_supported)},speed=1"
+                        caps = f"raw115={int(self.raw_ip_supported)},tls={int(self.tls_supported)},paqet={int(self.raw_tcp_supported)},speed=1"
                         sock.sendall(f"VXTCP1:HELLO_OK:{caps}\n".encode("utf-8"))
                     elif cmd == "PING" and len(parts) >= 4:
                         sock.sendall(f"VXTCP1:OK:{parts[3]}\n".encode("utf-8"))
@@ -587,7 +686,7 @@ class ProbeServer:
                         continue
                     cmd = parts[2]
                     if magic == "VXUDP1" and cmd == "HELLO":
-                        caps = f"raw115={int(self.raw_ip_supported)},tls={int(self.tls_supported)},speed=1"
+                        caps = f"raw115={int(self.raw_ip_supported)},tls={int(self.tls_supported)},paqet={int(self.raw_tcp_supported)},speed=1"
                         self._udp_sock.sendto(f"VXUDP1:HELLO_OK:{caps}".encode("utf-8"), addr)
                     elif cmd == "UP_START" and len(parts) >= 4:
                         run_id = parts[3]
@@ -726,6 +825,133 @@ class ProbeServer:
                 continue
 
 
+    def _raw_paqet_send_burst(
+        self,
+        target_ip: str,
+        dst_port: int,
+        run_id: str,
+        pad_bytes: int,
+        duration_ms: int,
+        max_pkts: int,
+    ) -> None:
+        sock = self._raw_tcp_sock
+        if sock is None:
+            return
+        dur_sec = max(0.2, min(3.0, duration_ms / 1000.0))
+        limit_pkts = max(10, min(5000, max_pkts))
+        pkt_size = max(64, min(1340, pad_bytes))
+        src_ip = _get_local_ipv4_for_target(target_ip)
+        deadline = time.perf_counter() + dur_sec
+        sent = 0
+        try:
+            while not self._stop_event.is_set() and sent < limit_pkts and time.perf_counter() < deadline:
+                hdr = RAW_PAQET_PREFIX + f"D:{run_id}:{sent}:".encode("utf-8")
+                payload = hdr + (b"P" * max(0, pkt_size - len(hdr)))
+                seg = _build_tcp_pa_segment(src_ip, target_ip, self.bound_port, dst_port, payload, seq=sent + 1)
+                sock.sendto(seg, (target_ip, 0))
+                sent += 1
+                if sent % 16 == 0:
+                    time.sleep(0.0001)
+            end_payload = RAW_PAQET_PREFIX + f"DOWN_END:{run_id}:{sent}".encode("utf-8")
+            end_seg = _build_tcp_pa_segment(src_ip, target_ip, self.bound_port, dst_port, end_payload, seq=sent + 1)
+            for _ in range(3):
+                if self._stop_event.is_set():
+                    break
+                sock.sendto(end_seg, (target_ip, 0))
+                time.sleep(0.005)
+        except OSError:
+            pass
+
+    def _raw_paqet_loop(self) -> None:
+        local_ip_cache: Dict[str, str] = {}
+        while not self._stop_event.is_set() and self._raw_tcp_sock is not None:
+            try:
+                data, addr = self._raw_tcp_sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            parsed = _parse_ipv4_tcp_packet(data)
+            if parsed is None:
+                continue
+            src_port, dst_port, _flags, payload = parsed
+            if dst_port != self.bound_port or not payload.startswith(RAW_PAQET_PREFIX):
+                continue
+            try:
+                body = payload[len(RAW_PAQET_PREFIX):len(RAW_PAQET_PREFIX) + 128].decode("utf-8", errors="ignore")
+                parts = body.split(":", 6)
+                if len(parts) < 2 or parts[0] != self.token:
+                    continue
+                cmd = parts[1]
+                src_ip_opt = local_ip_cache.get(addr[0])
+                if not src_ip_opt:
+                    src_ip_opt = _get_local_ipv4_for_target(addr[0])
+                    local_ip_cache[addr[0]] = src_ip_opt
+                reply_src_ip: str = src_ip_opt
+
+                def _send_reply(reply_payload: bytes) -> None:
+                    if self._raw_tcp_sock is None:
+                        return
+                    seg = _build_tcp_pa_segment(reply_src_ip, addr[0], self.bound_port, src_port, reply_payload)
+                    self._raw_tcp_sock.sendto(seg, (addr[0], 0))
+
+                if cmd == "HELLO":
+                    _send_reply(RAW_PAQET_PREFIX + b"HELLO_OK:speed=1")
+                elif cmd == "UP_START" and len(parts) >= 3:
+                    run_id = parts[2]
+                    now = time.perf_counter()
+                    stale = [k for k, v in self._paqet_up_runs.items() if now - v["created"] > 30.0]
+                    for k in stale:
+                        self._paqet_up_runs.pop(k, None)
+                    self._paqet_up_runs[(addr[0], src_port, run_id)] = {
+                        "bytes": 0,
+                        "pkts": 0,
+                        "first_ts": None,
+                        "last_ts": None,
+                        "created": now,
+                    }
+                    _send_reply(RAW_PAQET_PREFIX + f"UP_READY:{run_id}".encode("utf-8"))
+                elif cmd == "D" and len(parts) >= 3:
+                    run_id = parts[2]
+                    key = (addr[0], src_port, run_id)
+                    now = time.perf_counter()
+                    st = self._paqet_up_runs.get(key)
+                    if st is None:
+                        st = {"bytes": 0, "pkts": 0, "first_ts": now, "last_ts": now, "created": now}
+                        self._paqet_up_runs[key] = st
+                    if st["first_ts"] is None:
+                        st["first_ts"] = now
+                    st["last_ts"] = now
+                    st["bytes"] += len(payload)
+                    st["pkts"] += 1
+                elif cmd == "UP_END" and len(parts) >= 3:
+                    run_id = parts[2]
+                    st = self._paqet_up_runs.get((addr[0], src_port, run_id))
+                    rx_bytes = st["bytes"] if st else 0
+                    rx_pkts = st["pkts"] if st else 0
+                    if st and st["first_ts"] and st["last_ts"] and st["last_ts"] > st["first_ts"]:
+                        span_ms = max(1.0, (st["last_ts"] - st["first_ts"]) * 1000.0)
+                    else:
+                        span_ms = 1.0
+                    _send_reply(RAW_PAQET_PREFIX + f"UP_OK:{run_id}:{rx_bytes}:{rx_pkts}:{span_ms:.2f}".encode("utf-8"))
+                elif cmd == "DOWN_START" and len(parts) >= 6:
+                    run_id = parts[2]
+                    pad_bytes = int(parts[3])
+                    duration_ms = int(parts[4])
+                    max_pkts = int(parts[5])
+                    threading.Thread(
+                        target=self._raw_paqet_send_burst,
+                        args=(addr[0], src_port, run_id, pad_bytes, duration_ms, max_pkts),
+                        daemon=True,
+                    ).start()
+                elif cmd == "PING" and len(parts) >= 3:
+                    _send_reply(RAW_PAQET_PREFIX + f"OK:{parts[2]}".encode("utf-8"))
+                else:
+                    _send_reply(RAW_PAQET_PREFIX + f"OK:{cmd}".encode("utf-8"))
+            except Exception:
+                continue
+
+
 _GLOBAL_PROBE_LOCK = threading.Lock()
 _GLOBAL_PROBE_SERVER: Optional[ProbeServer] = None
 
@@ -738,6 +964,7 @@ def get_probe_server_status() -> Dict[str, Any]:
                 "port": DEFAULT_PROBE_PORT,
                 "token": DEFAULT_PROBE_TOKEN,
                 "raw_ip_supported": os.geteuid() == 0 if hasattr(os, "geteuid") else False,
+                "raw_tcp_supported": os.geteuid() == 0 if hasattr(os, "geteuid") else False,
                 "tls_supported": shutil.which("openssl") is not None,
                 "error": None,
             }
@@ -783,9 +1010,11 @@ def check_local_readiness() -> Dict[str, bool]:
             l2tp_ready = False
 
     et_ready = Path("/usr/local/bin/easytier-core").exists() or shutil.which("easytier-core") is not None
+    pq_ready = Path("/usr/local/bin/paqet").exists() or shutil.which("paqet") is not None
     return {
         "l2tpv3_ready": l2tp_ready,
         "easytier_ready": et_ready,
+        "paqet_ready": pq_ready,
         "raw_ip_capable": os.geteuid() == 0 if hasattr(os, "geteuid") else False,
     }
 
@@ -866,7 +1095,7 @@ def _probe_icmp(target_ip: str, count: int = 4, timeout_sec: float = 1.5) -> Dic
 
 
 def _probe_tcp_hello(target_ip: str, port: int, token: str, timeout_sec: float = 2.5) -> Tuple[bool, Dict[str, bool], Optional[str]]:
-    caps = {"raw115": False, "tls": False, "speed": False}
+    caps = {"raw115": False, "tls": False, "paqet": False, "speed": False}
     try:
         with socket.create_connection((target_ip, port), timeout=timeout_sec) as sock:
             sock.settimeout(timeout_sec)
@@ -876,6 +1105,7 @@ def _probe_tcp_hello(target_ip: str, port: int, token: str, timeout_sec: float =
                 meta = data.split(":", 2)[2]
                 caps["raw115"] = "raw115=1" in meta
                 caps["tls"] = "tls=1" in meta
+                caps["paqet"] = "paqet=1" in meta
                 caps["speed"] = "speed=1" in meta
                 return True, caps, None
             if data == "VXTCP1:AUTH_ERR":
@@ -886,7 +1116,7 @@ def _probe_tcp_hello(target_ip: str, port: int, token: str, timeout_sec: float =
 
 
 def _probe_udp_hello(target_ip: str, port: int, token: str, timeout_sec: float = 2.5) -> Tuple[bool, Dict[str, bool], Optional[str]]:
-    caps = {"raw115": False, "tls": False, "speed": False}
+    caps = {"raw115": False, "tls": False, "paqet": False, "speed": False}
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout_sec)
     try:
@@ -897,6 +1127,7 @@ def _probe_udp_hello(target_ip: str, port: int, token: str, timeout_sec: float =
             meta = text.split(":", 2)[2]
             caps["raw115"] = "raw115=1" in meta
             caps["tls"] = "tls=1" in meta
+            caps["paqet"] = "paqet=1" in meta
             caps["speed"] = "speed=1" in meta
             return True, caps, None
         if text == "VXUDP1:AUTH_ERR":
@@ -1778,6 +2009,290 @@ def _speed_test_raw_ip(
     return tx_mbps, rx_mbps
 
 
+def _probe_raw_paqet_tcp(
+    target_ip: str,
+    port: int,
+    token: str,
+    count: int,
+    timeout_sec: float,
+) -> Dict[str, Any]:
+    """Send unsolicited raw TCP PSH+ACK packets (Paqet wire pattern) and measure RTT/loss."""
+    rtts: List[float] = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+    except PermissionError:
+        res = _summarize_rtts([], count)
+        res["status"] = "skipped"
+        res["note"] = "Requires root privileges for raw TCP PSH+ACK probe"
+        return res
+    except Exception as exc:
+        res = _summarize_rtts([], count)
+        res["note"] = str(exc)
+        return res
+
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, 2 * 1024 * 1024)
+        except OSError:
+            pass
+
+    src_ip = _get_local_ipv4_for_target(target_ip)
+    client_port = secrets.randbelow(20000) + 40000
+    if client_port == port:
+        client_port += 1
+
+    pkt_timeout = min(timeout_sec, 1.0) if count > 20 else timeout_sec
+    sock.settimeout(pkt_timeout)
+    pre_count = min(5, count)
+
+    def _send_ping(seq: int) -> None:
+        payload = RAW_PAQET_PREFIX + f"{token}:PING:{seq}".encode("utf-8")
+        seg = _build_tcp_pa_segment(src_ip, target_ip, client_port, port, payload, seq=seq + 1)
+        sock.sendto(seg, (target_ip, 0))
+
+    try:
+        for seq in range(pre_count):
+            expected = RAW_PAQET_PREFIX + f"OK:{seq}".encode("utf-8")
+            t0 = time.perf_counter()
+            try:
+                _send_ping(seq)
+                deadline = time.perf_counter() + pkt_timeout
+                while time.perf_counter() < deadline:
+                    sock.settimeout(max(0.05, deadline - time.perf_counter()))
+                    data, addr = sock.recvfrom(4096)
+                    if addr[0] != target_ip:
+                        continue
+                    parsed = _parse_ipv4_tcp_packet(data)
+                    if parsed is None:
+                        continue
+                    sp, dp, _fl, pay = parsed
+                    if sp == port and dp == client_port and pay == expected:
+                        rtts.append((time.perf_counter() - t0) * 1000.0)
+                        break
+            except socket.timeout:
+                continue
+
+        if count > pre_count and rtts:
+            if count <= 20:
+                for seq in range(pre_count, count):
+                    expected = RAW_PAQET_PREFIX + f"OK:{seq}".encode("utf-8")
+                    t0 = time.perf_counter()
+                    try:
+                        _send_ping(seq)
+                        deadline = time.perf_counter() + pkt_timeout
+                        while time.perf_counter() < deadline:
+                            sock.settimeout(max(0.05, deadline - time.perf_counter()))
+                            data, addr = sock.recvfrom(4096)
+                            if addr[0] != target_ip:
+                                continue
+                            parsed = _parse_ipv4_tcp_packet(data)
+                            if parsed is None:
+                                continue
+                            sp, dp, _fl, pay = parsed
+                            if sp == port and dp == client_port and pay == expected:
+                                rtts.append((time.perf_counter() - t0) * 1000.0)
+                                break
+                    except socket.timeout:
+                        continue
+            else:
+                send_times: Dict[int, float] = {}
+                seen: set[int] = set()
+                done_sending = threading.Event()
+                prefix_ok = RAW_PAQET_PREFIX + b"OK:"
+
+                def _recv_loop() -> None:
+                    sock.settimeout(0.2)
+                    drain_until: Optional[float] = None
+                    while True:
+                        if done_sending.is_set():
+                            if drain_until is None:
+                                drain_until = time.perf_counter() + min(1.5, pkt_timeout)
+                            if time.perf_counter() >= drain_until or len(seen) >= (count - pre_count):
+                                break
+                        try:
+                            data, addr = sock.recvfrom(4096)
+                            if addr[0] != target_ip:
+                                continue
+                            parsed = _parse_ipv4_tcp_packet(data)
+                            if parsed is None:
+                                continue
+                            sp, dp, _fl, pay = parsed
+                            if sp != port or dp != client_port or not pay.startswith(prefix_ok):
+                                continue
+                            seq_i = int(pay[len(prefix_ok):].decode("utf-8", errors="ignore"))
+                            if seq_i in send_times and seq_i not in seen:
+                                seen.add(seq_i)
+                                rtts.append((time.perf_counter() - send_times[seq_i]) * 1000.0)
+                        except socket.timeout:
+                            continue
+                        except (OSError, ValueError):
+                            break
+
+                rx_th = threading.Thread(target=_recv_loop, daemon=True)
+                rx_th.start()
+                pacing = 0.0002 if count <= 200 else 0.0001
+                for seq in range(pre_count, count):
+                    send_times[seq] = time.perf_counter()
+                    try:
+                        _send_ping(seq)
+                    except OSError:
+                        pass
+                    time.sleep(pacing)
+                done_sending.set()
+                rx_th.join(timeout=min(2.5, pkt_timeout + 1.0))
+    finally:
+        sock.close()
+
+    return _summarize_rtts(rtts, count)
+
+
+def _speed_test_raw_paqet_tcp(
+    target_ip: str,
+    port: int,
+    token: str,
+    pad_bytes: int = 1340,
+    duration_sec: float = 0.7,
+    timeout_sec: float = 2.0,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Bidirectional bulk speed test using raw TCP PSH+ACK packets (Paqet wire pattern)."""
+    dur = max(0.2, min(3.0, duration_sec))
+    max_pkts = 5000
+    pkt_size = max(64, min(1340, pad_bytes))
+    tx_mbps: Optional[float] = None
+    rx_mbps: Optional[float] = None
+
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+    except Exception:
+        return None, None
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, 2 * 1024 * 1024)
+        except OSError:
+            pass
+
+    src_ip = _get_local_ipv4_for_target(target_ip)
+    client_port = secrets.randbelow(20000) + 40000
+    if client_port == port:
+        client_port += 1
+
+    def _send_seg(payload: bytes, seq: int = 1) -> None:
+        seg = _build_tcp_pa_segment(src_ip, target_ip, client_port, port, payload, seq=seq)
+        sock.sendto(seg, (target_ip, 0))
+
+    try:
+        # Upload (TX)
+        run_up = secrets.token_hex(4)
+        ready = False
+        ready_expected = RAW_PAQET_PREFIX + f"UP_READY:{run_up}".encode("utf-8")
+        for _ in range(3):
+            _send_seg(RAW_PAQET_PREFIX + f"{token}:UP_START:{run_up}".encode("utf-8"))
+            deadline = time.perf_counter() + min(0.5, timeout_sec)
+            while time.perf_counter() < deadline:
+                sock.settimeout(max(0.05, deadline - time.perf_counter()))
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    break
+                if addr[0] != target_ip:
+                    continue
+                parsed = _parse_ipv4_tcp_packet(data)
+                if parsed is None:
+                    continue
+                sp, dp, _fl, pay = parsed
+                if sp == port and dp == client_port and pay == ready_expected:
+                    ready = True
+                    break
+            if ready:
+                break
+
+        if ready:
+            t_send0 = time.perf_counter()
+            deadline = t_send0 + dur
+            seq = 0
+            while seq < max_pkts and time.perf_counter() < deadline:
+                hdr = RAW_PAQET_PREFIX + f"{token}:D:{run_up}:{seq}:".encode("utf-8")
+                pay = hdr + (b"P" * max(0, pkt_size - len(hdr)))
+                _send_seg(pay, seq=seq + 1)
+                seq += 1
+                if seq % 8 == 0:
+                    time.sleep(0.0002)
+            send_dt = max(0.005, time.perf_counter() - t_send0)
+            ok_prefix = RAW_PAQET_PREFIX + f"UP_OK:{run_up}:".encode("utf-8")
+            got_ok = False
+            for _ in range(3):
+                _send_seg(RAW_PAQET_PREFIX + f"{token}:UP_END:{run_up}".encode("utf-8"))
+                deadline = time.perf_counter() + min(0.5, timeout_sec)
+                while time.perf_counter() < deadline:
+                    sock.settimeout(max(0.05, deadline - time.perf_counter()))
+                    try:
+                        data, addr = sock.recvfrom(4096)
+                    except socket.timeout:
+                        break
+                    if addr[0] != target_ip:
+                        continue
+                    parsed = _parse_ipv4_tcp_packet(data)
+                    if parsed is None:
+                        continue
+                    sp, dp, _fl, pay = parsed
+                    if sp == port and dp == client_port and pay.startswith(ok_prefix):
+                        parts = pay[len(RAW_PAQET_PREFIX):].decode("utf-8", errors="ignore").split(":")
+                        if len(parts) >= 5:
+                            rx_bytes = int(parts[2])
+                            span_sec = float(parts[4]) / 1000.0
+                            if rx_bytes > 0:
+                                tx_mbps = round((rx_bytes * 8.0) / (max(send_dt, span_sec) * 1_000_000.0), 1)
+                        got_ok = True
+                        break
+                if got_ok:
+                    break
+
+        # Download (RX)
+        dn_bytes = 0
+        first_rx: Optional[float] = None
+        last_rx: Optional[float] = None
+        for _attempt in range(3):
+            run_dn = secrets.token_hex(4)
+            _send_seg(
+                RAW_PAQET_PREFIX + f"{token}:DOWN_START:{run_dn}:{pkt_size}:{int(dur * 1000)}:{max_pkts}".encode("utf-8")
+            )
+            sock.settimeout(0.35)
+            dn_deadline = time.perf_counter() + dur + 1.2
+            data_prefix = RAW_PAQET_PREFIX + f"D:{run_dn}:".encode("utf-8")
+            end_prefix = RAW_PAQET_PREFIX + f"DOWN_END:{run_dn}:".encode("utf-8")
+            while time.perf_counter() < dn_deadline:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                    if addr[0] != target_ip:
+                        continue
+                    parsed = _parse_ipv4_tcp_packet(data)
+                    if parsed is None:
+                        continue
+                    sp, dp, _fl, pay = parsed
+                    if sp != port or dp != client_port:
+                        continue
+                    now = time.perf_counter()
+                    if pay.startswith(data_prefix):
+                        if first_rx is None:
+                            first_rx = now
+                        last_rx = now
+                        dn_bytes += len(pay)
+                    elif pay.startswith(end_prefix):
+                        break
+                except socket.timeout:
+                    break
+            if dn_bytes > 0:
+                break
+        if dn_bytes > 0 and first_rx is not None and last_rx is not None:
+            dn_dt = max(0.005, last_rx - first_rx)
+            rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1)
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return tx_mbps, rx_mbps
+
+
 def _score_candidate(row: Dict[str, Any]) -> float:
     avg = float(row.get("avg_ms") or 9999.0)
     jitter = float(row.get("jitter_ms") or 0.0)
@@ -1793,6 +2308,7 @@ def _score_candidate(row: Dict[str, Any]) -> float:
     bonus = {
         "easytier_wss": -1.5,
         "easytier_tcp": -0.8,
+        "paqet_raw": -0.6,
         "easytier_ws": -0.5,
         "l2tpv3_ip": -0.4,
         "l2tpv3_udp": -0.2,
@@ -1994,6 +2510,7 @@ def run_tunnel_test(
             if et_wg.get("reachable") and run_speed:
                 et_wg_tx, et_wg_rx = _speed_test_udp(target_ip, port, token, "VXWG01", 1280, spd_dur, timeout_sec)
                 et_wg_tp = _combine_speed(et_wg_tx, et_wg_rx)
+                time.sleep(0.12)
             results.append({
                 "id": "easytier_wg",
                 "engine": "easytier",
@@ -2005,6 +2522,37 @@ def run_tunnel_test(
                 "rx_mbps": et_wg_rx,
                 "throughput_mbps": et_wg_tp,
                 **{k: et_wg[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+            })
+
+            # 8. Paqet Raw TCP (PSH+ACK)
+            if remote_caps.get("paqet"):
+                pq_raw = _probe_raw_paqet_tcp(target_ip, port, token, count, timeout_sec)
+            else:
+                pq_raw = _summarize_rtts([], count)
+                pq_raw["status"] = "skipped"
+                pq_raw["note"] = "Remote listener lacks root / raw TCP PSH+ACK support"
+            pq_tx = pq_rx = pq_tp = None
+            if pq_raw.get("reachable") and run_speed:
+                pq_tx, pq_rx = _speed_test_raw_paqet_tcp(target_ip, port, token, 1340, spd_dur, timeout_sec)
+                pq_tp = _combine_speed(pq_tx, pq_rx)
+            pq_note = pq_raw.get("note") or (
+                "Raw TCP PSH+ACK passed (stateful TCP bypass works)"
+                if pq_raw["reachable"]
+                else "Unsolicited TCP PSH+ACK dropped by stateful firewall/NAT"
+            )
+            if pq_raw.get("reachable") and run_speed and pq_tx is None and pq_rx is None:
+                pq_note = "Ping passed, but bulk raw TCP PSH+ACK speed test failed"
+            results.append({
+                "id": "paqet_raw",
+                "engine": "paqet",
+                "protocol": "raw-tcp",
+                "label": "Paqet (Raw TCP · PSH+ACK)",
+                "status": pq_raw.get("status") or ("pass" if pq_raw["reachable"] else "blocked"),
+                "note": pq_note,
+                "tx_mbps": pq_tx,
+                "rx_mbps": pq_rx,
+                "throughput_mbps": pq_tp,
+                **{k: pq_raw[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
             })
 
             passing = [r for r in results if r["status"] == "pass" and r["reachable"]]
@@ -2091,6 +2639,7 @@ def run_tunnel_test(
                 ("easytier_udp", "easytier", "udp", "EasyTier (UDP)"),
                 ("easytier_ws", "easytier", "ws", "EasyTier (WS · WebSocket)"),
                 ("easytier_wg", "easytier", "wg", "EasyTier (WG · WireGuard UDP)"),
+                ("paqet_raw", "paqet", "raw-tcp", "Paqet (Raw TCP · PSH+ACK)"),
             ]:
                 results.append({
                     "id": row_id,

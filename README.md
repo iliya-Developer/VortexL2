@@ -11,13 +11,13 @@ A modular CLI/TUI & Web Panel tool for managing multi-tunnel **L2TPv3**, **EasyT
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.8.0
+                                    v4.8.1
 ```
 
 ## ✨ Features
 
 - 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Cross-OS responsive web UI with fluid sliding drawers/tabs, real-time throughput chart, live topology map, simultaneous L2TPv3 + EasyTier + Paqet management, Tunnel Compatibility Tester, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
-- 🧪 **Two-Way Tunnel Compatibility & Speed Tester (`vortexl2 test` / `probe-listen`)**: Probe a remote server IP across **L2TPv3 (IP Proto 115 & UDP)** and **EasyTier (`tcp`/`udp`/`ws`/`wss`/`wg`)** with up to 1000 packets, latency, jitter, packet loss, **bidirectional bandwidth speed test (↓ RX / ↑ TX Mbps)** on all passing transports, automatic best-tunnel recommendation, and 1-click prefilled tunnel creation (plus one-way ICMP/TCP fallback when no listener is active)
+- 🧪 **Two-Way Tunnel Compatibility & Speed Tester (`vortexl2 test` / `probe-listen`)**: Probe a remote server IP across **L2TPv3 (IP Proto 115 & UDP)**, **EasyTier (`tcp`/`udp`/`ws`/`wss`/`wg`)**, and **Paqet (Raw TCP PSH+ACK)** with up to 1000 packets, latency, jitter, packet loss, **bidirectional bandwidth speed test (↓ RX / ↑ TX Mbps)** on all passing transports, automatic best-tunnel recommendation, and 1-click prefilled tunnel creation (plus one-way ICMP/TCP fallback when no listener is active)
 - 🔧 **Unified Rich TUI**: Manage **L2TPv3**, **EasyTier**, and **Paqet** tunnels simultaneously from one menu — choose tunnel type when creating a tunnel, with **Edit Tunnel** support
 - 📊 **Live Monitor (`rich.live`)**: Real-time RX/TX Mbps throughput, ping latency, total traffic, and active port connections across all tunnels
 - 🤖 **Non-Interactive CLI**: `vortexl2 status --json`, `vortexl2 list --json`, `vortexl2 test <ip> --json`, `vortexl2 probe-listen`, `vortexl2 restart [name|all|forwards]`, `vortexl2 monitor`
@@ -53,7 +53,7 @@ The installer automatically sets up **all prerequisites** in one step (no prompt
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.8.0
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.8.1
 ```
 
 ## 🚀 Quick Start

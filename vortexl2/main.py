@@ -1292,12 +1292,13 @@ def _render_tunnel_test_report(report: dict) -> None:
     rd = report.get("readiness", {})
     l2_rd = "[green]Ready[/]" if rd.get("l2tpv3_ready") else "[yellow]Missing[/]"
     et_rd = "[green]Ready[/]" if rd.get("easytier_ready") else "[yellow]Missing[/]"
+    pq_rd = "[green]Ready[/]" if rd.get("paqet_ready") else "[yellow]Missing[/]"
 
     ui.console.print(
         f"\n[bold]Target:[/] [cyan]{report['target_ip']}[/]  |  "
         f"[bold]Mode:[/] {mode_label}  |  "
         f"[bold]ICMP:[/] {icmp_str}  |  "
-        f"[bold]Local:[/] L2TPv3 {l2_rd}, EasyTier {et_rd}\n"
+        f"[bold]Local:[/] L2TPv3 {l2_rd}, EasyTier {et_rd}, Paqet {pq_rd}\n"
     )
 
     table = Table(title="Tunnel & Transport Compatibility", box=box.ROUNDED)
@@ -1813,7 +1814,7 @@ Commands:
   status [--json]     Show full tunnel, forward, and service status
   restart [target]    Restart a tunnel by name, 'all', or 'forwards'
   monitor             Open real-time traffic & ping monitor
-  test <ip>           Test remote server across L2TPv3 & EasyTier transports
+  test <ip>           Test remote server across L2TPv3, EasyTier & Paqet transports
   probe-listen        Run two-way probe listener on this server
   web                 Start the Liquid Glass Web Control Panel
   web-port [port]     Show or change the persistent Web Panel port

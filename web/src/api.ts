@@ -78,6 +78,7 @@ export interface ProbeListenerStatus {
   port: number;
   token: string;
   raw_ip_supported: boolean;
+  raw_tcp_supported?: boolean;
   tls_supported: boolean;
   firewall_note?: string | null;
   error: string | null;
@@ -86,7 +87,7 @@ export interface ProbeListenerStatus {
 
 export interface TunnelTestRow {
   id: string;
-  engine: "l2tpv3" | "easytier";
+  engine: TunnelEngine;
   protocol: string;
   label: string;
   status: "pass" | "blocked" | "skipped" | "untested";
@@ -113,6 +114,7 @@ export interface TunnelTestReport {
   readiness: {
     l2tpv3_ready: boolean;
     easytier_ready: boolean;
+    paqet_ready?: boolean;
     raw_ip_capable: boolean;
   };
   icmp: {
@@ -128,7 +130,7 @@ export interface TunnelTestReport {
   tcp_ports: { port: number; open: boolean; latency_ms: number | null }[];
   results: TunnelTestRow[];
   recommended: {
-    engine: "l2tpv3" | "easytier";
+    engine: TunnelEngine;
     protocol: string;
     label: string;
     avg_ms: number | null;
@@ -139,7 +141,7 @@ export interface TunnelTestReport {
     throughput_mbps?: number | null;
     reason: string;
     prefill: {
-      mode: "l2tpv3" | "easytier";
+      mode: TunnelEngine;
       remote_ip: string;
       encap_type: "ip" | "udp";
       et_protocol: string;

@@ -692,10 +692,16 @@ def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monk
             assert by_id["easytier_wss"]["status"] == "pass"
             assert (by_id["easytier_wss"].get("tx_mbps") or 0) > 0
             assert (by_id["easytier_wss"].get("rx_mbps") or 0) > 0
+        assert "paqet_ready" in report["readiness"]
+        assert "paqet_raw" in by_id
         if srv.raw_ip_supported:
             assert by_id["l2tpv3_ip"]["status"] == "pass"
             assert (by_id["l2tpv3_ip"].get("tx_mbps") or 0) > 0
             assert (by_id["l2tpv3_ip"].get("rx_mbps") or 0) > 0
+        if srv.raw_tcp_supported:
+            assert by_id["paqet_raw"]["status"] == "pass", f"paqet_raw failed: {by_id['paqet_raw']}"
+            assert (by_id["paqet_raw"].get("tx_mbps") or 0) > 0, f"paqet_raw missing tx_mbps: {by_id['paqet_raw']}"
+            assert (by_id["paqet_raw"].get("rx_mbps") or 0) > 0, f"paqet_raw missing rx_mbps: {by_id['paqet_raw']}"
         assert report["recommended"]["prefill"] is not None
         assert report["recommended"]["prefill"]["remote_ip"] == "127.0.0.1"
         assert (report["recommended"].get("throughput_mbps") or 0) > 0
@@ -724,6 +730,7 @@ def test_tunnel_tester_two_way_and_one_way_and_api(isolated_dirs, tmp_path, monk
     )
     assert fallback["mode"] == "one_way"
     assert fallback.get("diag_summary")
+    assert any(r["id"] == "paqet_raw" and r["engine"] == "paqet" for r in fallback["results"])
     assert all(r["status"] == "untested" for r in fallback["results"])
 
     # Web API endpoints for listener & test run

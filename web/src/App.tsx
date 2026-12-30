@@ -1611,7 +1611,7 @@ export function App() {
                     <h1 className="page-title">{t.testerTitle}</h1>
                   </div>
                   <p className="page-subtitle">
-                    Probe L2TPv3 (IP Proto 115 &amp; UDP) and EasyTier (TCP, UDP, WS, WSS, WG) against a remote server
+                    Probe L2TPv3 (IP Proto 115 &amp; UDP), EasyTier (TCP, UDP, WS, WSS, WG), and Paqet (Raw TCP PSH+ACK) against a remote server
                   </p>
                 </div>
               </div>
@@ -1703,7 +1703,7 @@ export function App() {
                     </span>
                   </div>
                   <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
-                    Enable this on the remote server so two-way probes can verify L2TPv3 IP-115, UDP, TCP, WS, WSS, and WG directly.
+                    Enable this on the remote server so two-way probes can verify L2TPv3 IP-115, UDP, TCP, WS, WSS, WG, and Paqet Raw TCP (PSH+ACK) directly.
                   </p>
                   {listenerStatus?.running && listenerStatus.firewall_note && (
                     <div className="pill pill-warning" style={{ height: "auto", padding: "6px 10px", borderRadius: 10, whiteSpace: "normal" }}>
@@ -1785,6 +1785,9 @@ export function App() {
                           </span>
                           <span className={`pill ${testerReport.readiness.easytier_ready ? "pill-accent" : "pill-neutral"}`}>
                             EasyTier Bin: {testerReport.readiness.easytier_ready ? "Ready" : "Missing"}
+                          </span>
+                          <span className={`pill ${testerReport.readiness.paqet_ready ? "pill-paqet" : "pill-neutral"}`}>
+                            Paqet Bin: {testerReport.readiness.paqet_ready ? "Ready" : "Missing"}
                           </span>
                           <span className={`pill ${testerReport.icmp.reachable ? "pill-positive" : "pill-negative"} mono`}>
                             ICMP: {testerReport.icmp.reachable ? `${testerReport.icmp.avg_ms} ms (${testerReport.icmp.loss_pct}% loss)` : "Blocked"}
