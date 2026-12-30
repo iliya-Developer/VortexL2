@@ -320,7 +320,7 @@ export const BridgeTesterCard: React.FC<Props> = ({
               className="input mono"
               value={remoteUrl}
               onChange={(e) => setRemoteUrl(e.target.value)}
-              placeholder="http://178.83.122.191:8080"
+              placeholder="http://203.0.113.10:8080"
               required
             />
           </div>
