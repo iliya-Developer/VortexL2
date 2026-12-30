@@ -75,6 +75,14 @@ export const TunnelModal: React.FC<Props> = ({
   const [pqKcpBlock, setPqKcpBlock] = useState("aes");
   const [pqConn, setPqConn] = useState(1);
   const [pqMtu, setPqMtu] = useState(1350);
+  const [pqRcvwnd, setPqRcvwnd] = useState("");
+  const [pqSndwnd, setPqSndwnd] = useState("");
+  const [pqNodelay, setPqNodelay] = useState(1);
+  const [pqInterval, setPqInterval] = useState(10);
+  const [pqResend, setPqResend] = useState(2);
+  const [pqNocongestion, setPqNocongestion] = useState(1);
+  const [pqWdelay, setPqWdelay] = useState(false);
+  const [pqAcknodelay, setPqAcknodelay] = useState(true);
   const [pqLocalFlag, setPqLocalFlag] = useState("PA");
   const [pqRemoteFlag, setPqRemoteFlag] = useState("PA");
   const [pqLogLevel, setPqLogLevel] = useState("info");
@@ -134,6 +142,14 @@ export const TunnelModal: React.FC<Props> = ({
         setPqKcpBlock(editTunnel.kcp_block || "aes");
         setPqConn(Number(editTunnel.conn || 1));
         setPqMtu(Number(editTunnel.mtu || 1350));
+        setPqRcvwnd(editTunnel.rcvwnd ? String(editTunnel.rcvwnd) : "");
+        setPqSndwnd(editTunnel.sndwnd ? String(editTunnel.sndwnd) : "");
+        setPqNodelay(Number(editTunnel.nodelay ?? 1));
+        setPqInterval(Number(editTunnel.interval ?? 10));
+        setPqResend(Number(editTunnel.resend ?? 2));
+        setPqNocongestion(Number(editTunnel.nocongestion ?? 1));
+        setPqWdelay(Boolean(editTunnel.wdelay ?? false));
+        setPqAcknodelay(editTunnel.acknodelay !== false);
         setPqLocalFlag(Array.isArray(editTunnel.local_flag) ? editTunnel.local_flag.join(",") : (editTunnel.local_flag || "PA"));
         setPqRemoteFlag(Array.isArray(editTunnel.remote_flag) ? editTunnel.remote_flag.join(",") : (editTunnel.remote_flag || "PA"));
         setPqLogLevel(editTunnel.log_level || "info");
@@ -200,6 +216,14 @@ export const TunnelModal: React.FC<Props> = ({
         setPqKcpBlock(d.kcp_block || "aes");
         setPqConn(Number(d.conn || 1));
         setPqMtu(Number(d.mtu || 1350));
+        setPqRcvwnd("");
+        setPqSndwnd("");
+        setPqNodelay(1);
+        setPqInterval(10);
+        setPqResend(2);
+        setPqNocongestion(1);
+        setPqWdelay(false);
+        setPqAcknodelay(true);
         setPqLocalFlag("PA");
         setPqRemoteFlag("PA");
         setPqLogLevel("info");
@@ -355,6 +379,14 @@ export const TunnelModal: React.FC<Props> = ({
           kcp_block: pqKcpBlock,
           conn: Number(pqConn),
           mtu: Number(pqMtu),
+          rcvwnd: pqRcvwnd.trim() ? Number(pqRcvwnd.trim()) : null,
+          sndwnd: pqSndwnd.trim() ? Number(pqSndwnd.trim()) : null,
+          nodelay: Number(pqNodelay),
+          interval: Number(pqInterval),
+          resend: Number(pqResend),
+          nocongestion: Number(pqNocongestion),
+          wdelay: Boolean(pqWdelay),
+          acknodelay: Boolean(pqAcknodelay),
           local_flag: flagSplit(pqLocalFlag || "PA"),
           remote_flag: flagSplit(pqRemoteFlag || "PA"),
           log_level: pqLogLevel,
@@ -786,7 +818,7 @@ export const TunnelModal: React.FC<Props> = ({
                       className="input mono"
                       type="number"
                       min={1}
-                      max={16}
+                      max={64}
                       value={pqConn}
                       onChange={(e) => setPqConn(Number(e.target.value))}
                       required
@@ -833,6 +865,72 @@ export const TunnelModal: React.FC<Props> = ({
                   <div className={`collapse-panel ${advancedOpen ? "open" : ""}`}>
                     <div className="collapse-inner">
                       <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 10 }}>
+                        <div className="grid grid-2">
+                          <div className="field">
+                            <label className="field-label">Receive Window (rcvwnd)</label>
+                            <input
+                              className="input mono"
+                              type="number"
+                              min={1}
+                              max={32768}
+                              value={pqRcvwnd}
+                              onChange={(e) => setPqRcvwnd(e.target.value)}
+                              placeholder={pqRole === "server" ? "Auto (1024) — try 2048+" : "Auto (512) — try 2048+"}
+                            />
+                          </div>
+                          <div className="field">
+                            <label className="field-label">Send Window (sndwnd)</label>
+                            <input
+                              className="input mono"
+                              type="number"
+                              min={1}
+                              max={32768}
+                              value={pqSndwnd}
+                              onChange={(e) => setPqSndwnd(e.target.value)}
+                              placeholder={pqRole === "server" ? "Auto (1024) — try 2048+" : "Auto (128) — try 2048+"}
+                            />
+                          </div>
+                        </div>
+
+                        {pqKcpMode === "manual" && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 10, padding: "10px 12px", borderRadius: 10, background: "rgba(255,255,255,0.03)", border: "1px solid var(--border-subtle)" }}>
+                            <div className="grid grid-4">
+                              <div className="field">
+                                <label className="field-label">NoDelay</label>
+                                <select className="select mono" value={pqNodelay} onChange={(e) => setPqNodelay(Number(e.target.value))}>
+                                  <option value={1}>1 (on)</option>
+                                  <option value={0}>0 (off)</option>
+                                </select>
+                              </div>
+                              <div className="field">
+                                <label className="field-label">Interval (ms)</label>
+                                <input className="input mono" type="number" min={10} max={5000} value={pqInterval} onChange={(e) => setPqInterval(Number(e.target.value))} />
+                              </div>
+                              <div className="field">
+                                <label className="field-label">Resend (0–2)</label>
+                                <input className="input mono" type="number" min={0} max={2} value={pqResend} onChange={(e) => setPqResend(Number(e.target.value))} />
+                              </div>
+                              <div className="field">
+                                <label className="field-label">NoCongestion</label>
+                                <select className="select mono" value={pqNocongestion} onChange={(e) => setPqNocongestion(Number(e.target.value))}>
+                                  <option value={1}>1 (max speed)</option>
+                                  <option value={0}>0 (fair)</option>
+                                </select>
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", gap: 18, flexWrap: "wrap" }}>
+                              <label className="checkbox-row">
+                                <input type="checkbox" checked={pqWdelay} onChange={(e) => setPqWdelay(e.target.checked)} />
+                                <span>Write Batching (wdelay)</span>
+                              </label>
+                              <label className="checkbox-row">
+                                <input type="checkbox" checked={pqAcknodelay} onChange={(e) => setPqAcknodelay(e.target.checked)} />
+                                <span>Immediate ACKs (acknodelay)</span>
+                              </label>
+                            </div>
+                          </div>
+                        )}
+
                         <div className="grid grid-2">
                           <div className="field">
                             <label className="field-label">Local TCP Flags</label>
