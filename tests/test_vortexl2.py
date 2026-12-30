@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import vortexl2.config as cfg_mod
 import vortexl2.easytier_manager as et_mod
+import vortexl2.paqet_manager as pq_mod
 import vortexl2.haproxy_manager as hap_mod
 import vortexl2.socat_manager as socat_mod
 import vortexl2.tunnel as tun_mod
@@ -38,6 +39,10 @@ def isolated_dirs(tmp_path, monkeypatch):
 
     monkeypatch.setattr(et_mod, "CONFIG_DIR", conf_dir)
     monkeypatch.setattr(et_mod, "TUNNELS_DIR", tunnels_dir)
+
+    monkeypatch.setattr(pq_mod, "CONFIG_DIR", conf_dir)
+    monkeypatch.setattr(pq_mod, "TUNNELS_DIR", tunnels_dir)
+    monkeypatch.setattr(pq_mod, "PAQET_CONF_DIR", conf_dir / "paqet")
 
     monkeypatch.setattr(dns_mod, "DNS_CONFIG_FILE", dns_file)
     return conf_dir, tunnels_dir
@@ -487,7 +492,7 @@ def test_live_monitor_snapshot_rates_and_connections(isolated_dirs):
          patch.object(live_mod, "probe_tunnel_connectivity", return_value={"reachable": True, "latency_ms": 11.5, "rx_bytes": 1000, "tx_bytes": 2000}), \
          patch.object(et_mod.EasyTierManager, "get_status", return_value=(True, "Running")):
         snap, samples = live_mod.collect_live_snapshot({})
-    assert snap["engines"] == ["l2tpv3", "easytier"]
+    assert snap["engines"] == ["l2tpv3", "easytier", "paqet"]
     assert len(snap["tunnels"]) == 2
     types_by_name = {row["name"]: row["type"] for row in snap["tunnels"]}
     assert types_by_name == {"live-tun": "l2tpv3", "live-et": "easytier"}
@@ -517,8 +522,8 @@ def test_cli_list_status_and_restart(isolated_dirs, capsys):
         rc = main_mod.cmd_list(as_json=True)
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["engines"] == ["l2tpv3", "easytier"]
-    assert out["counts"] == {"l2tpv3": 1, "easytier": 1}
+    assert out["engines"] == ["l2tpv3", "easytier", "paqet"]
+    assert out["counts"] == {"l2tpv3": 1, "easytier": 1, "paqet": 0}
     by_name = {t["name"]: t for t in out["tunnels"]}
     assert by_name["cli-l2"]["type"] == "l2tpv3"
     assert by_name["cli-et"]["type"] == "easytier"
@@ -588,9 +593,10 @@ def test_web_panel_auth_api_and_static_spa(isolated_dirs, monkeypatch):
     r_ov = client.get("/api/overview")
     assert r_ov.status_code == 200
     ov_json = r_ov.json()
-    assert ov_json["engines"] == ["l2tpv3", "easytier"]
+    assert ov_json["engines"] == ["l2tpv3", "easytier", "paqet"]
     assert "tunnel_counts" in ov_json
     assert "easytier" in ov_json["services"]
+    assert "paqet" in ov_json["services"]
 
     # Mode switch endpoint removed (both engines run simultaneously)
     assert client.post("/api/mode/tunnel", json={"tunnel_mode": "easytier"}).status_code == 404
@@ -870,3 +876,170 @@ def test_easytier_listener_only_mode_and_outbound_stall_diag(isolated_dirs, monk
          patch.object(tester_mod, "_speed_test_ws", return_value=(None, 140.0)):
         rep = tester_mod.run_tunnel_test("1.2.3.4", port=20999, token="tok", count=2, speed_test=True)
     assert "reverse-connect" in (rep.get("diag_summary") or "").lower()
+
+
+def test_paqet_config_isolation_yaml_parsers_and_api(isolated_dirs, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    conf_dir, _ = isolated_dirs
+    monkeypatch.setattr(web_mod, "CONFIG_DIR", conf_dir)
+    monkeypatch.setattr(web_mod, "WEB_CONFIG_FILE", conf_dir / "web_config.yaml")
+    web_mod.ensure_web_config(initial_password="paqet-pass")
+
+    # 1. Mutable defaults isolation
+    p1 = pq_mod.PaqetConfig("pq1", auto_save=False)
+    p2 = pq_mod.PaqetConfig("pq2", auto_save=False)
+    p1._config["forward_rules"] = [{"listen": "0.0.0.0:8443", "target": "127.0.0.1:443", "protocol": "tcp"}]
+    assert p2.forward_rules == []
+
+    # 2. Cross-engine isolation (ConfigManager must ignore Paqet YAMLs)
+    cm = cfg_mod.ConfigManager()
+    em = et_mod.EasyTierConfigManager()
+    pm = pq_mod.PaqetConfigManager()
+
+    l2 = cm.create_tunnel("iso-l2")
+    l2.local_ip = "1.1.1.1"
+    l2.remote_ip = "2.2.2.2"
+    l2.save()
+
+    et = em.create_tunnel("iso-et")
+    et.peer_ip = "3.3.3.3"
+    et.save()
+
+    pq = pm.create_tunnel("iso-pq", role="client")
+    pq._config["interface"] = "eth0"
+    pq._config["local_ip"] = "203.0.113.10"
+    pq._config["router_mac"] = "aa:bb:cc:dd:ee:ff"
+    pq._config["server_addr"] = "198.51.100.20:9999"
+    pq._config["kcp_key"] = "secret-key-123"
+    pq._config["socks5_enabled"] = True
+    pq._config["socks5_listen"] = "127.0.0.1:1080"
+    pq._config["forward_rules"] = [{"listen": "0.0.0.0:8443", "target": "127.0.0.1:443", "protocol": "tcp"}]
+    pq.save()
+
+    assert cm.list_tunnels() == ["iso-l2"]
+    assert em.list_tunnels() == ["iso-et"]
+    assert pm.list_tunnels() == ["iso-pq"]
+    assert cm.get_tunnel("iso-pq") is None
+    assert em.get_tunnel("iso-pq") is None
+    assert pm.get_tunnel("iso-l2") is None
+    assert pm.get_tunnel("iso-et") is None
+
+    # 3. YAML rendering (client & server)
+    client_doc = pq.build_paqet_yaml()
+    assert client_doc["role"] == "client"
+    assert client_doc["network"]["interface"] == "eth0"
+    assert client_doc["network"]["ipv4"]["addr"] == "203.0.113.10:0"
+    assert client_doc["network"]["ipv4"]["router_mac"] == "aa:bb:cc:dd:ee:ff"
+    assert client_doc["server"]["addr"] == "198.51.100.20:9999"
+    assert client_doc["socks5"] == [{"listen": "127.0.0.1:1080"}]
+    assert client_doc["forward"] == [{"listen": "0.0.0.0:8443", "target": "127.0.0.1:443", "protocol": "tcp"}]
+    assert client_doc["transport"]["protocol"] == "kcp"
+    assert client_doc["transport"]["kcp"]["key"] == "secret-key-123"
+
+    srv = pq_mod.PaqetConfig("iso-srv", auto_save=False)
+    srv._config.update({
+        "role": "server",
+        "interface": "ens3",
+        "local_ip": "198.51.100.20",
+        "router_mac": "11:22:33:44:55:66",
+        "port": 9999,
+        "kcp_key": "srv-key",
+        "kcp_mode": "manual",
+        "kcp_block": "aes-128-gcm",
+    })
+    srv_doc = srv.build_paqet_yaml()
+    assert srv_doc["role"] == "server"
+    assert srv_doc["listen"]["addr"] == ":9999"
+    assert srv_doc["network"]["ipv4"]["addr"] == "198.51.100.20:9999"
+    assert srv_doc["transport"]["kcp"]["nodelay"] == 1
+    assert srv_doc["transport"]["kcp"]["acknodelay"] is True
+
+    # 4. Forward rules normalization
+    norm_str = pq_mod.normalize_forward_rules("0.0.0.0:8080->127.0.0.1:80/tcp, 9000, invalid")
+    assert norm_str == [
+        {"listen": "0.0.0.0:8080", "target": "127.0.0.1:80", "protocol": "tcp"},
+        {"listen": "0.0.0.0:9000", "target": "127.0.0.1:9000", "protocol": "tcp"},
+    ]
+    norm_dict = pq_mod.normalize_forward_rules([
+        {"listen": "127.0.0.1:5353", "target": "8.8.8.8:53", "protocol": "udp"},
+        {"listen": "0.0.0.0:99999", "target": "127.0.0.1:80", "protocol": "tcp"},
+    ])
+    assert norm_dict == [{"listen": "127.0.0.1:5353", "target": "8.8.8.8:53", "protocol": "udp"}]
+
+    # 5. Server iptables rules builder
+    cmds = pq_mod.build_server_iptables_commands(9999, "vortexl2-paqet-iso-srv")
+    assert len(cmds) == 3
+    assert cmds[0][0:2] == ["raw", "PREROUTING"] and "NOTRACK" in cmds[0] and "--dport" in cmds[0]
+    assert cmds[1][0:2] == ["raw", "OUTPUT"] and "NOTRACK" in cmds[1] and "--sport" in cmds[1]
+    assert cmds[2][0:2] == ["mangle", "OUTPUT"] and "RST" in cmds[2] and "DROP" in cmds[2]
+    assert all("vortexl2-paqet-iso-srv" in c for c in cmds)
+
+    # 6. Network parsers
+    gw, dev = pq_mod.parse_default_route_output("default via 203.0.113.1 dev eth0 proto static\n")
+    assert gw == "203.0.113.1" and dev == "eth0"
+    ipv4 = pq_mod.parse_ip_addr_ipv4(
+        "2: eth0    inet 127.0.0.1/8 scope host lo\n"
+        "2: eth0    inet 203.0.113.10/24 brd 203.0.113.255 scope global eth0\n"
+    )
+    assert ipv4 == "203.0.113.10"
+    mac = pq_mod.parse_neigh_mac(
+        "203.0.113.1 dev eth0 lladdr AA:BB:CC:DD:EE:FF REACHABLE\n",
+        target_ip="203.0.113.1",
+    )
+    assert mac == "aa:bb:cc:dd:ee:ff"
+
+    # 7. FastAPI endpoints
+    cfg_mod.GlobalConfig().forward_mode = "nftables"
+    client = TestClient(web_mod.app)
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "paqet-pass"}).status_code == 200
+
+    with patch.object(pq_mod.PaqetManager, "check_paqet_installed", return_value=True), \
+         patch.object(pq_mod.PaqetManager, "get_paqet_version", return_value="v1.0.0-alpha.22"), \
+         patch.object(pq_mod.PaqetManager, "get_status", return_value=(True, "Running")), \
+         patch.object(pq_mod.PaqetManager, "start_tunnel", return_value=(True, "started")), \
+         patch.object(pq_mod.PaqetManager, "full_teardown", return_value=(True, "stopped")), \
+         patch.object(pq_mod.PaqetManager, "ping_test", return_value=(True, "pong 12ms")):
+        r_st = client.get("/api/paqet/status")
+        assert r_st.status_code == 200 and r_st.json()["installed"] is True
+
+        r_sec = client.get("/api/paqet/generate-secret")
+        assert r_sec.status_code == 200 and len(r_sec.json()["kcp_key"]) >= 16
+
+        r_def = client.get("/api/network/defaults?side=IRAN&mode=paqet")
+        assert r_def.status_code == 200 and r_def.json()["mode"] == "paqet"
+
+        r_create = client.post("/api/tunnels/paqet", json={
+            "name": "api-pq",
+            "role": "client",
+            "interface": "eth0",
+            "local_ip": "203.0.113.10",
+            "router_mac": "aa:bb:cc:dd:ee:ff",
+            "port": 9999,
+            "server_addr": "198.51.100.20:9999",
+            "kcp_key": "api-kcp-key",
+            "kcp_mode": "fast",
+            "kcp_block": "aes",
+            "conn": 2,
+            "mtu": 1350,
+            "socks5_enabled": True,
+            "socks5_listen": "127.0.0.1:1080",
+            "forward_rules": [{"listen": "0.0.0.0:8443", "target": "127.0.0.1:443", "protocol": "tcp"}],
+        })
+        assert r_create.status_code == 200, r_create.text
+
+        r_list = client.get("/api/tunnels/paqet")
+        assert r_list.status_code == 200
+        names = [t["name"] for t in r_list.json()["tunnels"]]
+        assert "api-pq" in names and "iso-pq" in names
+
+        # External port forward API must reject Paqet tunnels
+        r_fwd = client.post("/api/forwards/add", json={"tunnel_name": "api-pq", "ports": "443", "protocol": "tcp"})
+        assert r_fwd.status_code == 400 and "built-in" in r_fwd.json()["detail"].lower()
+
+        r_ping = client.post("/api/tunnels/paqet/api-pq/ping")
+        assert r_ping.status_code == 200 and r_ping.json()["ok"] is True
+
+        r_del = client.delete("/api/tunnels/paqet/api-pq")
+        assert r_del.status_code == 200
+        assert pm.get_tunnel("api-pq") is None

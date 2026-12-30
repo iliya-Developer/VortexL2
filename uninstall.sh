@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # VortexL2 Uninstaller
-# L2TPv3 & EasyTier Tunnel Manager for Ubuntu/Debian
+# L2TPv3, EasyTier & Paqet Tunnel Manager for Ubuntu/Debian
 #
 # Usage: bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/uninstall.sh)
 #
@@ -101,6 +101,27 @@ pkill -9 -x easytier-cli 2>/dev/null || true
 rm -f /usr/local/bin/easytier-core /usr/local/bin/easytier-cli
 rm -f "$SYSTEMD_DIR"/vortexl2-easytier-*.service
 echo -e "${GREEN}  ✓ EasyTier removed${NC}"
+
+# 2b. Stop and remove Paqet & comment-tagged iptables rules
+echo -e "${YELLOW}Stopping and removing Paqet...${NC}"
+for svc in "$SYSTEMD_DIR"/vortexl2-paqet-*.service; do
+    if [ -f "$svc" ]; then
+        svc_name=$(basename "$svc")
+        systemctl stop "$svc_name" 2>/dev/null || true
+        systemctl disable "$svc_name" 2>/dev/null || true
+    fi
+done
+pkill -9 -x paqet 2>/dev/null || true
+rm -f /usr/local/bin/paqet
+rm -f "$SYSTEMD_DIR"/vortexl2-paqet-*.service
+if command -v iptables &> /dev/null; then
+    for tbl in raw mangle; do
+        iptables -t "$tbl" -S 2>/dev/null | grep 'vortexl2-paqet-' | sed 's/^-A /-D /' | while read -r rule; do
+            iptables -t "$tbl" $rule 2>/dev/null || true
+        done
+    done
+fi
+echo -e "${GREEN}  ✓ Paqet removed${NC}" 
 
 # 3. Remove DNS Manager & Cron jobs
 echo -e "${YELLOW}[3/7] Removing DNS Manager and cron jobs...${NC}"

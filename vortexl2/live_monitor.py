@@ -158,6 +158,34 @@ def collect_live_snapshot(
             "tx_bytes": tx,
         })
 
+    # 3. Paqet tunnels (raw-packet TCP/KCP — no dedicated virtual TUN interface)
+    from .paqet_manager import PaqetConfigManager, PaqetManager
+    for cfg in PaqetConfigManager().get_all_tunnels():
+        mgr = PaqetManager(cfg)
+        is_running, status_text = mgr.get_status()
+        rx, tx = (0, 0)
+        rx_rate, tx_rate, rx_mbps, tx_mbps = "0.00 Mbps", "0.00 Mbps", 0.0, 0.0
+        new_samples[cfg.name] = (rx, tx, now)
+
+        tunnel_rows.append({
+            "name": cfg.name,
+            "type": "paqet",
+            "interface": cfg.interface_name,
+            "local_ip": cfg.local_ip or "-",
+            "remote_ip": f":{cfg.port}" if cfg.role == "server" else (cfg.server_addr or "-"),
+            "role": cfg.role,
+            "running": is_running,
+            "reachable": is_running,
+            "status": f"Running ({cfg.role.upper()})" if is_running else status_text,
+            "latency_ms": None,
+            "rx_rate": rx_rate,
+            "tx_rate": tx_rate,
+            "rx_mbps": rx_mbps,
+            "tx_mbps": tx_mbps,
+            "rx_bytes": rx,
+            "tx_bytes": tx,
+        })
+
     fwd_mgr = get_forward_manager(None)
     forwards = fwd_mgr.list_forwards() if fwd_mgr else []
     conn_counts = count_active_port_connections([int(f["port"]) for f in forwards])
@@ -165,7 +193,7 @@ def collect_live_snapshot(
         fwd["connections"] = conn_counts.get(int(fwd["port"]), 0)
 
     snapshot = {
-        "engines": ["l2tpv3", "easytier"],
+        "engines": ["l2tpv3", "easytier", "paqet"],
         "forward_mode": forward_mode,
         "timestamp": time.strftime("%H:%M:%S"),
         "tunnels": tunnel_rows,
@@ -178,9 +206,10 @@ def render_live_dashboard(snapshot: Dict[str, Any]) -> Group:
     """Render Rich renderables for the live monitor dashboard."""
     l2tp_count = sum(1 for t in snapshot["tunnels"] if t.get("type") == "l2tpv3")
     et_count = sum(1 for t in snapshot["tunnels"] if t.get("type") == "easytier")
+    pq_count = sum(1 for t in snapshot["tunnels"] if t.get("type") == "paqet")
     header = Panel(
         f"[bold cyan]VortexL2 Live Monitor[/]  |  "
-        f"Tunnels: [green]L2TPv3:{l2tp_count} + EasyTier:{et_count}[/]  |  "
+        f"Tunnels: [green]L2TPv3:{l2tp_count} + EasyTier:{et_count} + Paqet:{pq_count}[/]  |  "
         f"Forward: [yellow]{snapshot['forward_mode'].upper()}[/]  |  "
         f"Updated: [white]{snapshot['timestamp']}[/]  |  "
         f"[dim]Press Ctrl+C to return[/]",

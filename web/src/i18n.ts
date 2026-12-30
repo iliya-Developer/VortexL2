@@ -10,7 +10,7 @@ export const t = {
   navLogs: "Logs & Settings",
   signOut: "Sign out",
   loginTitle: "Sign in to VortexL2",
-  loginSubtitle: "Manage L2TPv3, EasyTier, and TCP/UDP forwarding",
+  loginSubtitle: "Manage L2TPv3, EasyTier, Paqet, and TCP/UDP forwarding",
   username: "Username",
   password: "Password",
   signIn: "Sign in",

@@ -33,7 +33,7 @@ class GlobalConfig:
     """Global configuration for VortexL2 (forward mode, tunnel mode, etc.)."""
 
     VALID_FORWARD_MODES = ["none", "haproxy", "socat", "nftables"]
-    VALID_TUNNEL_MODES = ["l2tpv3", "easytier"]
+    VALID_TUNNEL_MODES = ["l2tpv3", "easytier", "paqet"]
 
     def __init__(self):
         self._config: Dict[str, Any] = {}
@@ -374,12 +374,12 @@ class ConfigManager:
         try:
             with open(file_path, "r") as f:
                 data = yaml.safe_load(f) or {}
-            return data.get("tunnel_type", "l2tpv3") != "easytier"
+            return data.get("tunnel_type", "l2tpv3") == "l2tpv3"
         except Exception:
             return False
 
     def list_tunnels(self) -> List[str]:
-        """List all configured L2TPv3 tunnel names (excludes EasyTier configs)."""
+        """List all configured L2TPv3 tunnel names (excludes EasyTier and Paqet configs)."""
         if not TUNNELS_DIR.exists():
             return []
 
@@ -513,11 +513,16 @@ class ConfigManager:
 
 
 def get_all_configured_tunnels() -> List[Any]:
-    """Return all configured tunnels across both L2TPv3 and EasyTier simultaneously."""
+    """Return all configured tunnels across L2TPv3, EasyTier, and Paqet simultaneously."""
     from .easytier_manager import EasyTierConfigManager
-    return ConfigManager().get_all_tunnels() + EasyTierConfigManager().get_all_tunnels()
+    from .paqet_manager import PaqetConfigManager
+    return (
+        ConfigManager().get_all_tunnels()
+        + EasyTierConfigManager().get_all_tunnels()
+        + PaqetConfigManager().get_all_tunnels()
+    )
 
 
 def get_active_mode_tunnels() -> List[Any]:
-    """Backward-compatible alias returning all configured L2TPv3 and EasyTier tunnels."""
+    """Backward-compatible alias returning all configured L2TPv3, EasyTier, and Paqet tunnels."""
     return get_all_configured_tunnels()

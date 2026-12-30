@@ -210,14 +210,17 @@ def _ensure_easytier_binaries() -> bool:
 
 
 def _list_all_tunnel_entries() -> List[Tuple[str, Any]]:
-    """Return all configured tunnels across L2TPv3 and EasyTier as (type, config) tuples."""
+    """Return all configured tunnels across L2TPv3, EasyTier, and Paqet as (type, config) tuples."""
     from vortexl2.easytier_manager import EasyTierConfigManager
+    from vortexl2.paqet_manager import PaqetConfigManager
 
     entries: List[Tuple[str, Any]] = []
     for cfg in ConfigManager().get_all_tunnels():
         entries.append(("l2tpv3", cfg))
     for cfg in EasyTierConfigManager().get_all_tunnels():
         entries.append(("easytier", cfg))
+    for cfg in PaqetConfigManager().get_all_tunnels():
+        entries.append(("paqet", cfg))
     entries.sort(key=lambda item: item[1].name)
     return entries
 
@@ -226,7 +229,7 @@ def _prompt_select_any_tunnel(
     title: str = "Available Tunnels",
     auto_single: bool = False,
 ) -> Optional[Tuple[str, Any]]:
-    """Prompt user to select any configured tunnel (L2TPv3 or EasyTier)."""
+    """Prompt user to select any configured tunnel (L2TPv3, EasyTier, or Paqet)."""
     entries = _list_all_tunnel_entries()
     if not entries:
         ui.show_warning("No tunnels configured. Create one first.")
@@ -237,8 +240,13 @@ def _prompt_select_any_tunnel(
 
     ui.console.print(f"\n[bold white]{title}:[/]")
     for i, (ttype, cfg) in enumerate(entries, 1):
-        badge = "[cyan]L2TPv3[/]" if ttype == "l2tpv3" else "[magenta]EASYTIER[/]"
-        target = getattr(cfg, "remote_forward_ip", None) or getattr(cfg, "remote_ip", None) or getattr(cfg, "peer_ip", None) or "-"
+        if ttype == "l2tpv3":
+            badge = "[cyan]L2TPv3[/]"
+        elif ttype == "easytier":
+            badge = "[magenta]EASYTIER[/]"
+        else:
+            badge = "[green]PAQET[/]"
+        target = getattr(cfg, "server_addr", None) or getattr(cfg, "remote_forward_ip", None) or getattr(cfg, "remote_ip", None) or getattr(cfg, "peer_ip", None) or "-"
         ui.console.print(f"  [bold cyan][{i}][/] {cfg.name}  {badge}  [dim]({target})[/]")
     ui.console.print("  [bold cyan][0][/] Cancel")
 
@@ -349,13 +357,15 @@ def handle_health_watchdog_menu():
 # ============================================
 
 def cmd_apply():
-    """Apply all L2TPv3 and EasyTier tunnel configurations simultaneously (idempotent)."""
+    """Apply all L2TPv3, EasyTier, and Paqet tunnel configurations simultaneously (idempotent)."""
     from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
+    from vortexl2.paqet_manager import PaqetConfigManager, PaqetManager
 
     l2tp_tunnels = ConfigManager().get_all_tunnels()
     et_tunnels = EasyTierConfigManager().get_all_tunnels()
+    pq_tunnels = PaqetConfigManager().get_all_tunnels()
 
-    if not l2tp_tunnels and not et_tunnels:
+    if not l2tp_tunnels and not et_tunnels and not pq_tunnels:
         print("VortexL2: No tunnels configured, skipping")
         return 0
 
@@ -382,6 +392,17 @@ def cmd_apply():
             tunnel_mgr = EasyTierManager(config)
             success, msg = tunnel_mgr.start_tunnel()
             print(f"EasyTier tunnel '{config.name}': {msg}")
+            if not success:
+                errors += 1
+
+    if pq_tunnels:
+        for config in pq_tunnels:
+            if not config.is_configured():
+                print(f"VortexL2: Paqet tunnel '{config.name}' not fully configured, skipping")
+                continue
+            pq_mgr = PaqetManager(config)
+            success, msg = pq_mgr.start_tunnel()
+            print(f"Paqet tunnel '{config.name}': {msg}")
             if not success:
                 errors += 1
 
@@ -580,12 +601,14 @@ def handle_forwards_menu(manager: ConfigManager):
 
 
 def handle_logs(manager: Optional[ConfigManager] = None):
-    """View logs across L2TPv3, EasyTier, Forward Daemon, Watchdog, and Web Panel."""
+    """View logs across L2TPv3, EasyTier, Paqet, Forward Daemon, Watchdog, and Web Panel."""
     ui.show_banner()
     et_units = sorted(p.name for p in Path("/etc/systemd/system").glob("vortexl2-easytier-*.service"))
+    pq_units = sorted(p.name for p in Path("/etc/systemd/system").glob("vortexl2-paqet-*.service"))
     services = [
         "vortexl2-tunnel.service",
         *et_units,
+        *pq_units,
         "vortexl2-forward-daemon.service",
         "vortexl2-watchdog.service",
         "vortexl2-web.service",
@@ -877,22 +900,92 @@ def handle_dns_menu():
 # UNIFIED INTERACTIVE HANDLERS & MAIN MENU
 # ============================================
 
+def handle_paqet_create_tunnel():
+    """Handle Paqet raw-packet tunnel creation with optional binary download."""
+    from vortexl2.config import validate_tunnel_name
+    from vortexl2.paqet_manager import PaqetConfigManager, PaqetManager, download_paqet_binary
+    from vortexl2.paqet_ui import prompt_paqet_config, prompt_paqet_role
+
+    ui.show_banner()
+    pm = PaqetConfigManager()
+
+    temp_mgr = PaqetManager(pm.create_tunnel("temp-check"))
+    if not temp_mgr.check_paqet_installed():
+        ui.show_warning("Paqet binary not found at /usr/local/bin/paqet")
+        if ui.confirm("Download latest Paqet binary from GitHub now?", default=True):
+            ui.show_info("Downloading Paqet...")
+            ok_dl, msg_dl = download_paqet_binary()
+            if not ok_dl:
+                ui.show_error(msg_dl)
+                ui.wait_for_enter()
+                return
+            ui.show_success(msg_dl)
+        else:
+            ui.wait_for_enter()
+            return
+
+    role = prompt_paqet_role()
+    if not role:
+        return
+
+    existing_count = len(_list_all_tunnel_entries())
+    default_name = f"paqet{existing_count + 1}"
+    while pm.tunnel_exists(default_name):
+        existing_count += 1
+        default_name = f"paqet{existing_count + 1}"
+
+    while True:
+        name = ui.Prompt.ask("[bold cyan]Tunnel Name[/]", default=default_name).strip()
+        try:
+            validate_tunnel_name(name)
+        except ValueError as exc:
+            ui.show_error(str(exc))
+            continue
+        if pm.tunnel_exists(name):
+            ui.show_error(f"Tunnel '{name}' already exists!")
+            continue
+        break
+
+    cfg = pm.create_tunnel(name, role=role)
+    if not prompt_paqet_config(cfg, role):
+        ui.show_error("Configuration cancelled.")
+        ui.wait_for_enter()
+        return
+
+    mgr = PaqetManager(cfg)
+    ok, msg = mgr.start_tunnel()
+    if ok:
+        cfg.save()
+        ui.show_success(msg)
+        if cfg.role == "server":
+            ui.show_output(cfg.get_iptables_rules_text(), "Paqet Server iptables Rules")
+            ui.show_info(f"Match this KCP Key on the Client side: {cfg.kcp_key}")
+    else:
+        mgr.full_teardown()
+        ui.show_error(msg)
+    ui.wait_for_enter()
+
+
 def handle_create_tunnel_unified():
-    """Prompt user to choose tunnel type (L2TPv3 or EasyTier) and create it."""
+    """Prompt user to choose tunnel type (L2TPv3, EasyTier, or Paqet) and create it."""
     ui.show_banner()
     ttype = ui.prompt_tunnel_type()
     if not ttype:
         return
     if ttype == "easytier":
         handle_easytier_create_tunnel()
+    elif ttype == "paqet":
+        handle_paqet_create_tunnel()
     else:
         handle_create_tunnel(ConfigManager())
 
 
 def handle_edit_tunnel_unified():
-    """Select any L2TPv3 or EasyTier tunnel and edit it."""
-    from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
+    """Select any L2TPv3, EasyTier, or Paqet tunnel and edit it."""
+    from vortexl2.easytier_manager import EasyTierManager
     from vortexl2.easytier_ui import prompt_edit_easytier_config
+    from vortexl2.paqet_manager import PaqetManager
+    from vortexl2.paqet_ui import prompt_paqet_config
 
     ui.show_banner()
     picked = _prompt_select_any_tunnel("Select Tunnel to Edit")
@@ -912,6 +1005,15 @@ def handle_edit_tunnel_unified():
             ui.show_success(msg)
         else:
             ui.show_error(msg)
+        ui.wait_for_enter()
+    elif ttype == "paqet":
+        if not prompt_paqet_config(cfg, cfg.role):
+            ui.show_error("Edit cancelled.")
+            ui.wait_for_enter()
+            return
+        cfg.save()
+        ok, msg = PaqetManager(cfg).restart_tunnel()
+        ui.show_success(msg) if ok else ui.show_error(msg)
         ui.wait_for_enter()
     else:
         manager = ConfigManager()
@@ -934,8 +1036,9 @@ def handle_edit_tunnel_unified():
 
 
 def handle_delete_tunnel_unified():
-    """Select any L2TPv3 or EasyTier tunnel and delete it."""
+    """Select any L2TPv3, EasyTier, or Paqet tunnel and delete it."""
     from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
+    from vortexl2.paqet_manager import PaqetConfigManager, PaqetManager
 
     ui.show_banner()
     picked = _prompt_select_any_tunnel("Select Tunnel to Delete")
@@ -946,19 +1049,24 @@ def handle_delete_tunnel_unified():
     if not ui.confirm(f"Are you sure you want to delete {ttype.upper()} tunnel '{cfg.name}'?", default=False):
         return
 
-    forward = get_forward_manager(cfg)
-    if cfg.forwarded_ports:
-        ui.show_info("Clearing port forwards...")
-        if forward:
-            for port in list(cfg.forwarded_ports):
-                forward.remove_forward(port)
-        else:
-            cfg.forwarded_ports = []
+    if ttype != "paqet":
+        forward = get_forward_manager(cfg)
+        if cfg.forwarded_ports:
+            ui.show_info("Clearing port forwards...")
+            if forward:
+                for port in list(cfg.forwarded_ports):
+                    forward.remove_forward(port)
+            else:
+                cfg.forwarded_ports = []
 
     if ttype == "easytier":
         _, msg = EasyTierManager(cfg).full_teardown()
         ui.show_output(msg, "Tunnel Teardown")
         EasyTierConfigManager().delete_tunnel(cfg.name)
+    elif ttype == "paqet":
+        _, msg = PaqetManager(cfg).full_teardown()
+        ui.show_output(msg, "Tunnel Teardown")
+        PaqetConfigManager().delete_tunnel(cfg.name)
     else:
         _, msg = TunnelManager(cfg).full_teardown()
         ui.show_output(msg, "Tunnel Teardown")
@@ -969,17 +1077,21 @@ def handle_delete_tunnel_unified():
 
 
 def handle_list_tunnels_unified():
-    """Display both L2TPv3 and EasyTier tunnels together."""
+    """Display L2TPv3, EasyTier, and Paqet tunnels together."""
     from vortexl2.easytier_manager import EasyTierConfigManager
     from vortexl2.easytier_ui import show_easytier_tunnel_list
+    from vortexl2.paqet_manager import PaqetConfigManager
+    from vortexl2.paqet_ui import show_paqet_tunnels_table
 
     ui.show_banner()
     cm = ConfigManager()
     em = EasyTierConfigManager()
+    pm = PaqetConfigManager()
     l2tp_list = cm.get_all_tunnels()
     et_list = em.get_all_tunnels()
+    pq_list = pm.get_all_tunnels()
 
-    if not l2tp_list and not et_list:
+    if not l2tp_list and not et_list and not pq_list:
         ui.console.print("[yellow]No tunnels configured yet.[/]")
     else:
         if l2tp_list:
@@ -987,13 +1099,17 @@ def handle_list_tunnels_unified():
             ui.console.print()
         if et_list:
             show_easytier_tunnel_list(em)
+            ui.console.print()
+        if pq_list:
+            show_paqet_tunnels_table()
 
     ui.wait_for_enter()
 
 
 def handle_restart_tunnel_unified():
-    """Restart a specific L2TPv3/EasyTier tunnel or all tunnels."""
+    """Restart a specific L2TPv3/EasyTier/Paqet tunnel or all tunnels."""
     from vortexl2.easytier_manager import EasyTierManager
+    from vortexl2.paqet_manager import PaqetManager
 
     ui.show_banner()
     entries = _list_all_tunnel_entries()
@@ -1004,7 +1120,12 @@ def handle_restart_tunnel_unified():
 
     ui.console.print("\n[bold white]Restart Tunnel:[/]")
     for i, (ttype, cfg) in enumerate(entries, 1):
-        badge = "[cyan]L2TPv3[/]" if ttype == "l2tpv3" else "[magenta]EASYTIER[/]"
+        if ttype == "l2tpv3":
+            badge = "[cyan]L2TPv3[/]"
+        elif ttype == "easytier":
+            badge = "[magenta]EASYTIER[/]"
+        else:
+            badge = "[green]PAQET[/]"
         ui.console.print(f"  [bold cyan][{i}][/] {cfg.name}  {badge}")
     ui.console.print("  [bold cyan][A][/] Restart ALL Tunnels")
     ui.console.print("  [bold cyan][0][/] Cancel")
@@ -1041,6 +1162,8 @@ def handle_restart_tunnel_unified():
     ui.show_info(f"Restarting {ttype.upper()} tunnel '{cfg.name}'...")
     if ttype == "easytier":
         ok, msg = EasyTierManager(cfg).restart_tunnel()
+    elif ttype == "paqet":
+        ok, msg = PaqetManager(cfg).restart_tunnel()
     else:
         tm = TunnelManager(cfg)
         tm.full_teardown()
@@ -1058,6 +1181,13 @@ def handle_forwards_menu_unified():
         ui.wait_for_enter()
         return
     ttype, cfg = picked
+    if ttype == "paqet":
+        ui.show_info(
+            "Paqet uses built-in raw-packet SOCKS5 & forward rules inside its config "
+            "(not HAProxy/Socat/nftables). Use 'Edit Tunnel' to manage Paqet forward rules."
+        )
+        ui.wait_for_enter()
+        return
     _run_forwards_loop(cfg, title_prefix=f"{ttype.upper()} tunnel")
 
 
@@ -1459,14 +1589,17 @@ def cmd_web_port(port_arg: Optional[str] = None, as_json: bool = False) -> int:
 
 
 def cmd_list(as_json: bool = False) -> int:
-    """Non-interactive CLI: list all configured L2TPv3 and EasyTier tunnels."""
+    """Non-interactive CLI: list all configured L2TPv3, EasyTier, and Paqet tunnels."""
     import json
     from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
     from vortexl2.easytier_ui import show_easytier_tunnel_list
+    from vortexl2.paqet_manager import PaqetConfigManager, PaqetManager
+    from vortexl2.paqet_ui import show_paqet_tunnels_table
 
     items = []
     l2tp_tunnels = ConfigManager().get_all_tunnels()
     et_tunnels = EasyTierConfigManager().get_all_tunnels()
+    pq_tunnels = PaqetConfigManager().get_all_tunnels()
 
     for cfg in l2tp_tunnels:
         tm = TunnelManager(cfg)
@@ -1503,15 +1636,35 @@ def cmd_list(as_json: bool = False) -> int:
             "status": status,
         })
 
+    for cfg in pq_tunnels:
+        running, status = PaqetManager(cfg).get_status()
+        items.append({
+            "name": cfg.name,
+            "type": "paqet",
+            "role": cfg.role,
+            "interface": cfg.interface_name,
+            "local_ip": cfg.local_ip,
+            "server_addr": cfg.server_addr,
+            "port": cfg.port,
+            "kcp_mode": cfg.kcp_mode,
+            "kcp_block": cfg.kcp_block,
+            "socks5_enabled": cfg.socks5_enabled,
+            "socks5_listen": cfg.socks5_listen,
+            "forward_rules": cfg.forward_rules,
+            "forwarded_ports": cfg.forwarded_ports,
+            "running": running,
+            "status": status,
+        })
+
     if as_json:
         print(json.dumps({
-            "engines": ["l2tpv3", "easytier"],
-            "counts": {"l2tpv3": len(l2tp_tunnels), "easytier": len(et_tunnels)},
+            "engines": ["l2tpv3", "easytier", "paqet"],
+            "counts": {"l2tpv3": len(l2tp_tunnels), "easytier": len(et_tunnels), "paqet": len(pq_tunnels)},
             "tunnels": items,
         }, indent=2))
         return 0
 
-    if not l2tp_tunnels and not et_tunnels:
+    if not l2tp_tunnels and not et_tunnels and not pq_tunnels:
         ui.console.print("[yellow]No tunnels configured.[/]")
         return 0
 
@@ -1520,6 +1673,9 @@ def cmd_list(as_json: bool = False) -> int:
         ui.console.print()
     if et_tunnels:
         show_easytier_tunnel_list(EasyTierConfigManager())
+        ui.console.print()
+    if pq_tunnels:
+        show_paqet_tunnels_table()
     return 0
 
 
@@ -1544,8 +1700,9 @@ def cmd_status(as_json: bool = False) -> int:
 
     l2tp_count = sum(1 for t in snapshot["tunnels"] if t.get("type") == "l2tpv3")
     et_count = sum(1 for t in snapshot["tunnels"] if t.get("type") == "easytier")
+    pq_count = sum(1 for t in snapshot["tunnels"] if t.get("type") == "paqet")
     ui.console.print(
-        f"[bold cyan]VortexL2 {__version__}[/] | Tunnels: [green]L2TPv3:{l2tp_count} + EasyTier:{et_count}[/] | "
+        f"[bold cyan]VortexL2 {__version__}[/] | Tunnels: [green]L2TPv3:{l2tp_count} + EasyTier:{et_count} + Paqet:{pq_count}[/] | "
         f"Forward: [yellow]{snapshot['forward_mode'].upper()}[/] | "
         f"Daemon: {snapshot['services']['forward_daemon']} | Watchdog: {snapshot['services']['watchdog']}\n"
     )
@@ -1563,8 +1720,9 @@ def cmd_status(as_json: bool = False) -> int:
 
 
 def cmd_restart(target: str = "all") -> int:
-    """Non-interactive CLI: restart a tunnel (L2TPv3 or EasyTier), all tunnels, or forwards."""
+    """Non-interactive CLI: restart a tunnel (L2TPv3, EasyTier, or Paqet), all tunnels, or forwards."""
     from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
+    from vortexl2.paqet_manager import PaqetConfigManager, PaqetManager
 
     if target == "forwards":
         if get_forward_mode() == "none":
@@ -1576,12 +1734,14 @@ def cmd_restart(target: str = "all") -> int:
 
     cm = ConfigManager()
     em = EasyTierConfigManager()
+    pm = PaqetConfigManager()
     errors = 0
 
     if target == "all":
         l2tp_tunnels = cm.get_all_tunnels()
         et_tunnels = em.get_all_tunnels()
-        if not l2tp_tunnels and not et_tunnels:
+        pq_tunnels = pm.get_all_tunnels()
+        if not l2tp_tunnels and not et_tunnels and not pq_tunnels:
             print("VortexL2: No tunnels configured")
             return 0
 
@@ -1599,6 +1759,13 @@ def cmd_restart(target: str = "all") -> int:
             _ensure_easytier_binaries()
             for cfg in et_tunnels:
                 ok, msg = EasyTierManager(cfg).restart_tunnel()
+                print(msg)
+                if not ok:
+                    errors += 1
+
+        if pq_tunnels:
+            for cfg in pq_tunnels:
+                ok, msg = PaqetManager(cfg).restart_tunnel()
                 print(msg)
                 if not ok:
                     errors += 1
@@ -1621,6 +1788,12 @@ def cmd_restart(target: str = "all") -> int:
         print(msg)
         return 0 if ok else 1
 
+    pq_cfg = pm.get_tunnel(target)
+    if pq_cfg:
+        ok, msg = PaqetManager(pq_cfg).restart_tunnel()
+        print(msg)
+        return 0 if ok else 1
+
     print(f"VortexL2: Tunnel '{target}' not found")
     return 1
 
@@ -1630,7 +1803,7 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
 
     parser = argparse.ArgumentParser(
-        description="VortexL2 - L2TPv3 & EasyTier Tunnel Manager",
+        description="VortexL2 - L2TPv3, EasyTier & Paqet Tunnel Manager",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Commands:

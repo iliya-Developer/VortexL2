@@ -64,6 +64,20 @@ from vortexl2.easytier_manager import (
     EasyTierManager,
     VALID_EASYTIER_PROTOCOLS,
 )
+from vortexl2.paqet_manager import (
+    PaqetConfig,
+    PaqetConfigManager,
+    PaqetManager,
+    VALID_KCP_BLOCKS,
+    VALID_KCP_MODES,
+    VALID_PAQET_ROLES,
+    detect_network_info,
+    download_paqet_binary,
+    generate_paqet_secret,
+    get_paqet_arch,
+    is_valid_mac,
+    normalize_forward_rules,
+)
 from vortexl2.forward import get_forward_manager, get_forward_mode, set_forward_mode
 from vortexl2.live_monitor import collect_live_snapshot
 from vortexl2.network_check import check_subnet_conflict, suggest_free_subnets
@@ -416,6 +430,75 @@ class EasyTierUpdateRequest(BaseModel):
     external_node: Optional[str] = None
 
 
+class PaqetForwardRule(BaseModel):
+    listen: str
+    target: str
+    protocol: str = "tcp"
+
+
+class PaqetCreateRequest(BaseModel):
+    name: str
+    role: str = "client"  # "client" | "server"
+    interface: str
+    local_ip: str
+    router_mac: str
+    port: int = Field(default=9999, ge=1, le=65535)
+    server_addr: str = ""
+    kcp_key: str = ""
+    kcp_mode: str = "fast"
+    kcp_block: str = "aes"
+    conn: int = Field(default=1, ge=1, le=256)
+    mtu: int = Field(default=1350, ge=50, le=1500)
+    rcvwnd: Optional[int] = None
+    sndwnd: Optional[int] = None
+    nodelay: int = 1
+    interval: int = 10
+    resend: int = 2
+    nocongestion: int = 1
+    wdelay: bool = False
+    acknodelay: bool = True
+    local_flag: List[str] = Field(default_factory=lambda: ["PA"])
+    remote_flag: List[str] = Field(default_factory=lambda: ["PA"])
+    log_level: str = "info"
+    socks5_enabled: bool = True
+    socks5_listen: str = "127.0.0.1:1080"
+    socks5_username: str = ""
+    socks5_password: str = ""
+    forward_rules: List[PaqetForwardRule] = Field(default_factory=list)
+    auto_iptables: bool = True
+
+
+class PaqetUpdateRequest(BaseModel):
+    role: str = "client"
+    interface: str
+    local_ip: str
+    router_mac: str
+    port: int = Field(default=9999, ge=1, le=65535)
+    server_addr: str = ""
+    kcp_key: str = ""
+    kcp_mode: str = "fast"
+    kcp_block: str = "aes"
+    conn: int = Field(default=1, ge=1, le=256)
+    mtu: int = Field(default=1350, ge=50, le=1500)
+    rcvwnd: Optional[int] = None
+    sndwnd: Optional[int] = None
+    nodelay: int = 1
+    interval: int = 10
+    resend: int = 2
+    nocongestion: int = 1
+    wdelay: bool = False
+    acknodelay: bool = True
+    local_flag: List[str] = Field(default_factory=lambda: ["PA"])
+    remote_flag: List[str] = Field(default_factory=lambda: ["PA"])
+    log_level: str = "info"
+    socks5_enabled: bool = True
+    socks5_listen: str = "127.0.0.1:1080"
+    socks5_username: str = ""
+    socks5_password: str = ""
+    forward_rules: List[PaqetForwardRule] = Field(default_factory=list)
+    auto_iptables: bool = True
+
+
 class AddForwardsRequest(BaseModel):
     tunnel_name: str
     ports: str
@@ -652,13 +735,17 @@ async def api_overview(user: str = Depends(require_auth)):
         snap["host"] = _collect_host_metrics()
         et_tunnels = EasyTierConfigManager().get_all_tunnels()
         et_active = any(EasyTierManager(cfg).get_status()[0] for cfg in et_tunnels) if et_tunnels else False
+        pq_tunnels = PaqetConfigManager().get_all_tunnels()
+        pq_active = any(PaqetManager(cfg).get_status()[0] for cfg in pq_tunnels) if pq_tunnels else False
         snap["tunnel_counts"] = {
             "l2tpv3": len(ConfigManager().list_tunnels()),
             "easytier": len(et_tunnels),
+            "paqet": len(pq_tunnels),
         }
         snap["services"] = {
             "tunnel": _service_state("vortexl2-tunnel.service"),
             "easytier": "active" if et_active else "inactive",
+            "paqet": "active" if pq_active else "inactive",
             "forward_daemon": _service_state("vortexl2-forward-daemon.service"),
             "watchdog": _service_state("vortexl2-watchdog.service"),
             "haproxy": _service_state("haproxy.service"),
@@ -684,13 +771,39 @@ async def api_network_defaults(side: str = "IRAN", mode: Optional[str] = None, u
         free_subnets = suggest_free_subnets(count=4, prefix=30)
         cm = ConfigManager()
         em = EasyTierConfigManager()
-        idx = len(cm.list_tunnels()) + len(em.list_tunnels()) + 1
+        pm = PaqetConfigManager()
+        idx = len(cm.list_tunnels()) + len(em.list_tunnels()) + len(pm.list_tunnels()) + 1
         name = f"tunnel{idx}"
         while cm.tunnel_exists(name):
             idx += 1
             name = f"tunnel{idx}"
 
-        if target_mode == "easytier":
+        if target_mode == "paqet":
+            role = "client" if side == "IRAN" else "server"
+            cfg = pm.create_tunnel(f"paqet{idx}", role=role)
+            net_info = detect_network_info()
+            temp_mgr = PaqetManager(cfg)
+            return {
+                "mode": "paqet",
+                "suggested_name": cfg.name,
+                "role": role,
+                "interface": net_info.get("interface", ""),
+                "interfaces": net_info.get("interfaces", []),
+                "local_ip": net_info.get("local_ip") or detected_ip,
+                "gateway_ip": net_info.get("gateway_ip", ""),
+                "router_mac": net_info.get("router_mac", ""),
+                "port": cfg.port,
+                "kcp_key": cfg.kcp_key,
+                "kcp_mode": cfg.kcp_mode,
+                "kcp_block": cfg.kcp_block,
+                "conn": cfg.conn,
+                "mtu": cfg.mtu,
+                "socks5_listen": cfg.socks5_listen,
+                "paqet_installed": temp_mgr.check_paqet_installed(),
+                "detected_public_ip": detected_ip,
+                "free_subnets": free_subnets,
+            }
+        elif target_mode == "easytier":
             cfg = em.create_tunnel(name)
             parts = cfg.local_ip.split(".")
             prefix = ".".join(parts[:3])
@@ -1074,11 +1187,239 @@ async def api_restart_easytier(name: str, user: str = Depends(require_auth)):
 
 
 # ============================================
+# PAQET TUNNELS API
+# ============================================
+
+def _apply_paqet_fields(cfg: PaqetConfig, body: Any) -> None:
+    role = body.role.lower().strip()
+    if role not in VALID_PAQET_ROLES:
+        raise HTTPException(status_code=400, detail=f"role must be one of {VALID_PAQET_ROLES}")
+    kcp_mode = body.kcp_mode.lower().strip()
+    if kcp_mode not in VALID_KCP_MODES:
+        raise HTTPException(status_code=400, detail=f"kcp_mode must be one of {VALID_KCP_MODES}")
+    kcp_block = body.kcp_block.lower().strip()
+    if kcp_block not in VALID_KCP_BLOCKS:
+        raise HTTPException(status_code=400, detail=f"kcp_block must be one of {VALID_KCP_BLOCKS}")
+    if not body.interface.strip():
+        raise HTTPException(status_code=400, detail="Network interface is required")
+    if not is_valid_ip(body.local_ip.strip()):
+        raise HTTPException(status_code=400, detail="Invalid local IPv4 address")
+    if not is_valid_mac(body.router_mac.strip()):
+        raise HTTPException(status_code=400, detail="Invalid router MAC address (expected aa:bb:cc:dd:ee:ff)")
+    server_addr = body.server_addr.strip()
+    if role == "client":
+        if not server_addr:
+            raise HTTPException(status_code=400, detail="server_addr is required for client role")
+        if ":" not in server_addr:
+            server_addr = f"{server_addr}:{body.port}"
+    kcp_key = body.kcp_key.strip() or generate_paqet_secret()
+
+    cfg._config["role"] = role
+    cfg._config["interface"] = body.interface.strip()
+    cfg._config["local_ip"] = body.local_ip.strip()
+    cfg._config["router_mac"] = body.router_mac.strip().lower()
+    cfg._config["port"] = int(body.port)
+    cfg._config["server_addr"] = server_addr
+    cfg._config["kcp_key"] = kcp_key
+    cfg._config["kcp_mode"] = kcp_mode
+    cfg._config["kcp_block"] = kcp_block
+    cfg._config["conn"] = int(body.conn)
+    cfg._config["mtu"] = int(body.mtu)
+    cfg._config["rcvwnd"] = int(body.rcvwnd) if body.rcvwnd else None
+    cfg._config["sndwnd"] = int(body.sndwnd) if body.sndwnd else None
+    cfg._config["nodelay"] = int(body.nodelay)
+    cfg._config["interval"] = int(body.interval)
+    cfg._config["resend"] = int(body.resend)
+    cfg._config["nocongestion"] = int(body.nocongestion)
+    cfg._config["wdelay"] = bool(body.wdelay)
+    cfg._config["acknodelay"] = bool(body.acknodelay)
+    cfg._config["local_flag"] = [f.strip().upper() for f in (body.local_flag or ["PA"]) if f.strip()]
+    cfg._config["remote_flag"] = [f.strip().upper() for f in (body.remote_flag or ["PA"]) if f.strip()]
+    cfg._config["log_level"] = body.log_level.lower().strip() or "info"
+    cfg._config["socks5_enabled"] = bool(body.socks5_enabled)
+    cfg._config["socks5_listen"] = body.socks5_listen.strip() or "127.0.0.1:1080"
+    cfg._config["socks5_username"] = body.socks5_username
+    cfg._config["socks5_password"] = body.socks5_password
+    cfg._config["forward_rules"] = normalize_forward_rules(
+        [r.model_dump() if hasattr(r, "model_dump") else r.dict() for r in (body.forward_rules or [])]
+    )
+    cfg._config["auto_iptables"] = bool(body.auto_iptables)
+
+
+@app.get("/api/paqet/status")
+async def api_paqet_status(user: str = Depends(require_auth)):
+    def _info():
+        dummy = PaqetManager(PaqetConfig("status-check", auto_save=False))
+        installed = dummy.check_paqet_installed()
+        return {
+            "installed": installed,
+            "version": dummy.get_paqet_version() if installed else None,
+            "arch": get_paqet_arch(),
+        }
+
+    return await asyncio.to_thread(_info)
+
+
+@app.post("/api/paqet/install")
+async def api_paqet_install(user: str = Depends(require_auth)):
+    def _install():
+        ok, msg = download_paqet_binary()
+        if not ok:
+            raise HTTPException(status_code=500, detail=msg)
+        return {"ok": True, "message": msg}
+
+    return await asyncio.to_thread(_install)
+
+
+@app.get("/api/paqet/network-info")
+async def api_paqet_network_info(iface: Optional[str] = None, user: str = Depends(require_auth)):
+    return await asyncio.to_thread(detect_network_info, iface)
+
+
+@app.get("/api/paqet/generate-secret")
+async def api_paqet_generate_secret(user: str = Depends(require_auth)):
+    return {"kcp_key": generate_paqet_secret()}
+
+
+@app.get("/api/tunnels/paqet")
+async def api_list_paqet(user: str = Depends(require_auth)):
+    def _list():
+        pm = PaqetConfigManager()
+        out = []
+        for cfg in pm.get_all_tunnels():
+            mgr = PaqetManager(cfg)
+            running, status_str = mgr.get_status()
+            out.append({
+                **cfg.to_dict(),
+                "running": running,
+                "status": status_str,
+                "paqet_yaml": cfg.render_paqet_yaml(),
+            })
+        return {"tunnels": out}
+
+    return await asyncio.to_thread(_list)
+
+
+@app.post("/api/tunnels/paqet")
+async def api_create_paqet(body: PaqetCreateRequest, user: str = Depends(require_auth)):
+    try:
+        name = validate_tunnel_name(body.name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    def _create():
+        pm = PaqetConfigManager()
+        if pm.tunnel_exists(name):
+            raise HTTPException(status_code=409, detail=f"Tunnel '{name}' already exists")
+
+        cfg = pm.create_tunnel(name, role=body.role)
+        _apply_paqet_fields(cfg, body)
+
+        mgr = PaqetManager(cfg)
+        if not mgr.check_paqet_installed():
+            ok_dl, msg_dl = download_paqet_binary()
+            if not ok_dl:
+                raise HTTPException(status_code=500, detail=f"Paqet binary missing and auto-download failed: {msg_dl}")
+
+        ok, msg = mgr.start_tunnel()
+        if not ok:
+            mgr.full_teardown()
+            raise HTTPException(status_code=500, detail=msg)
+        cfg.save()
+        return {"ok": True, "message": msg, "tunnel": cfg.to_dict()}
+
+    return await asyncio.to_thread(_create)
+
+
+@app.put("/api/tunnels/paqet/{name}")
+async def api_update_paqet(name: str, body: PaqetUpdateRequest, user: str = Depends(require_auth)):
+    try:
+        name = validate_tunnel_name(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    def _update():
+        pm = PaqetConfigManager()
+        cfg = pm.get_tunnel(name)
+        if not cfg:
+            raise HTTPException(status_code=404, detail=f"Tunnel '{name}' not found")
+
+        _apply_paqet_fields(cfg, body)
+        cfg.save()
+
+        ok, msg = PaqetManager(cfg).restart_tunnel()
+        if not ok:
+            raise HTTPException(status_code=500, detail=msg)
+        return {"ok": True, "message": msg, "tunnel": cfg.to_dict()}
+
+    return await asyncio.to_thread(_update)
+
+
+@app.delete("/api/tunnels/paqet/{name}")
+async def api_delete_paqet(name: str, user: str = Depends(require_auth)):
+    try:
+        name = validate_tunnel_name(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    def _delete():
+        pm = PaqetConfigManager()
+        cfg = pm.get_tunnel(name)
+        if not cfg:
+            raise HTTPException(status_code=404, detail=f"Tunnel '{name}' not found")
+        PaqetManager(cfg).full_teardown()
+        pm.delete_tunnel(name)
+        return {"ok": True, "message": f"Paqet tunnel '{name}' deleted"}
+
+    return await asyncio.to_thread(_delete)
+
+
+@app.post("/api/tunnels/paqet/{name}/restart")
+async def api_restart_paqet(name: str, user: str = Depends(require_auth)):
+    try:
+        name = validate_tunnel_name(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    def _restart():
+        cfg = PaqetConfigManager().get_tunnel(name)
+        if not cfg:
+            raise HTTPException(status_code=404, detail=f"Tunnel '{name}' not found")
+        ok, msg = PaqetManager(cfg).restart_tunnel()
+        if not ok:
+            raise HTTPException(status_code=500, detail=msg)
+        return {"ok": True, "message": msg}
+
+    return await asyncio.to_thread(_restart)
+
+
+@app.post("/api/tunnels/paqet/{name}/ping")
+async def api_ping_paqet(name: str, user: str = Depends(require_auth)):
+    try:
+        name = validate_tunnel_name(name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    def _ping():
+        cfg = PaqetConfigManager().get_tunnel(name)
+        if not cfg:
+            raise HTTPException(status_code=404, detail=f"Tunnel '{name}' not found")
+        ok, msg = PaqetManager(cfg).ping_test()
+        return {"ok": ok, "message": msg}
+
+    return await asyncio.to_thread(_ping)
+
+
+# ============================================
 # PORT FORWARDS API
 # ============================================
 
 def _get_tunnel_by_name(name: str):
-    return ConfigManager().get_tunnel(name) or EasyTierConfigManager().get_tunnel(name)
+    return (
+        ConfigManager().get_tunnel(name)
+        or EasyTierConfigManager().get_tunnel(name)
+        or PaqetConfigManager().get_tunnel(name)
+    )
 
 
 @app.get("/api/forwards")
@@ -1105,6 +1446,11 @@ async def api_add_forwards(body: AddForwardsRequest, user: str = Depends(require
         cfg = _get_tunnel_by_name(body.tunnel_name)
         if not cfg:
             raise HTTPException(status_code=404, detail=f"Tunnel '{body.tunnel_name}' not found")
+        if getattr(cfg, "tunnel_type", "") == "paqet":
+            raise HTTPException(
+                status_code=400,
+                detail="Paqet uses built-in forward rules inside its tunnel config. Edit the Paqet tunnel to add/remove forwards.",
+            )
         mgr = get_forward_manager(cfg)
         if not mgr:
             raise HTTPException(status_code=400, detail="Port forwarding is disabled. Select a forward mode first.")
@@ -1372,6 +1718,7 @@ async def api_logs(service: str = "vortexl2-forward-daemon.service", lines: int 
 
     def _read():
         et_units = sorted(p.name for p in Path("/etc/systemd/system").glob("vortexl2-easytier-*.service"))
+        pq_units = sorted(p.name for p in Path("/etc/systemd/system").glob("vortexl2-paqet-*.service"))
         available = [
             "vortexl2-forward-daemon.service",
             "vortexl2-tunnel.service",
@@ -1379,6 +1726,7 @@ async def api_logs(service: str = "vortexl2-forward-daemon.service", lines: int 
             "vortexl2-web.service",
             "haproxy.service",
             *et_units,
+            *pq_units,
         ]
         res = subprocess.run(
             ["journalctl", "-u", service, "-n", str(lines), "--no-pager"],

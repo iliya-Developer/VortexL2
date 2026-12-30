@@ -31,26 +31,29 @@ logger = logging.getLogger(__name__)
 
 from vortexl2.config import ConfigManager, TunnelConfig
 from vortexl2.easytier_manager import EasyTierConfigManager, EasyTierManager
+from vortexl2.paqet_manager import PaqetConfigManager, PaqetManager
 from vortexl2.forward import get_forward_mode
 from vortexl2.health_monitor import HealthMonitor
 from vortexl2.tunnel import TunnelManager
 
 
 class TunnelWatchdog:
-    """Monitors and recovers L2TPv3, EasyTier, and port-forward health."""
+    """Monitors and recovers L2TPv3, EasyTier, Paqet, and port-forward health."""
 
     def __init__(self, check_interval: int = 30, recovery_delay: int = 5):
         self.check_interval = check_interval
         self.recovery_delay = recovery_delay
         self.config_manager = ConfigManager()
         self.easytier_manager = EasyTierConfigManager()
+        self.paqet_manager = PaqetConfigManager()
         self.health_monitor = HealthMonitor(check_interval, failure_threshold=2)
         self.running = False
         self.tunnel_managers = {}
         self.easytier_failures = {}
+        self.paqet_failures = {}
 
     async def initialize(self):
-        """Initialize tunnel managers for all configured L2TPv3 and EasyTier tunnels."""
+        """Initialize tunnel managers for all configured L2TPv3, EasyTier, and Paqet tunnels."""
         for tunnel_config in self.config_manager.get_all_tunnels():
             if tunnel_config.is_configured():
                 self.tunnel_managers[tunnel_config.name] = TunnelManager(tunnel_config)
@@ -58,11 +61,15 @@ class TunnelWatchdog:
         for et_config in self.easytier_manager.get_all_tunnels():
             if et_config.is_configured():
                 logger.info(f"Initialized watchdog for EasyTier tunnel: {et_config.name}")
+        for pq_config in self.paqet_manager.get_all_tunnels():
+            if pq_config.is_configured():
+                logger.info(f"Initialized watchdog for Paqet tunnel: {pq_config.name}")
 
     async def check_health(self):
-        """Check health of all L2TPv3 tunnels, EasyTier tunnels, and forwarded ports."""
+        """Check health of all L2TPv3, EasyTier, Paqet tunnels, and forwarded ports."""
         l2tp_tunnels = [t for t in self.config_manager.get_all_tunnels() if t.is_configured()]
         et_tunnels = [t for t in self.easytier_manager.get_all_tunnels() if t.is_configured()]
+        pq_tunnels = [t for t in self.paqet_manager.get_all_tunnels() if t.is_configured()]
 
         tunnel_statuses = self.health_monitor.check_all_tunnel_health(l2tp_tunnels)
 
@@ -77,6 +84,17 @@ class TunnelWatchdog:
                 logger.warning(
                     f"EasyTier tunnel '{et_cfg.name}' unhealthy (svc={svc_ok}, iface={iface_ok}, "
                     f"failures={self.easytier_failures[et_cfg.name]})"
+                )
+
+        for pq_cfg in pq_tunnels:
+            svc_ok, _ = PaqetManager(pq_cfg).get_status()
+            if svc_ok:
+                self.paqet_failures[pq_cfg.name] = 0
+            else:
+                self.paqet_failures[pq_cfg.name] = self.paqet_failures.get(pq_cfg.name, 0) + 1
+                logger.warning(
+                    f"Paqet tunnel '{pq_cfg.name}' unhealthy (svc={svc_ok}, "
+                    f"failures={self.paqet_failures[pq_cfg.name]})"
                 )
 
         all_ports = []
@@ -125,6 +143,21 @@ class TunnelWatchdog:
             logger.error(f"Exception during EasyTier recovery: {e}")
             return False
 
+    async def recover_unhealthy_paqet(self, pq_config):
+        """Attempt to recover an unhealthy Paqet tunnel."""
+        logger.warning(f"Attempting to recover Paqet tunnel: {pq_config.name}")
+        try:
+            ok, msg = PaqetManager(pq_config).restart_tunnel()
+            if ok:
+                self.paqet_failures[pq_config.name] = 0
+                logger.info(f"Successfully recovered Paqet tunnel: {pq_config.name}")
+                return True
+            logger.error(f"Failed to recover Paqet tunnel {pq_config.name}: {msg}")
+            return False
+        except Exception as e:
+            logger.error(f"Exception during Paqet recovery: {e}")
+            return False
+
     async def recover_unhealthy_ports(self, ports_to_recover):
         """Recover unhealthy ports by restarting the forward daemon/service without deleting YAML config."""
         if not ports_to_recover or get_forward_mode() == "none":
@@ -166,6 +199,12 @@ class TunnelWatchdog:
                 await self.recover_unhealthy_easytier(et_cfg)
                 await asyncio.sleep(2)
 
+        pq_tunnels = self.paqet_manager.get_all_tunnels()
+        for pq_cfg in pq_tunnels:
+            if self.paqet_failures.get(pq_cfg.name, 0) >= self.health_monitor.failure_threshold:
+                await self.recover_unhealthy_paqet(pq_cfg)
+                await asyncio.sleep(2)
+
         if unhealthy_ports:
             await self.recover_unhealthy_ports(unhealthy_ports)
 
@@ -186,10 +225,14 @@ class TunnelWatchdog:
                     name for name, cnt in self.easytier_failures.items()
                     if cnt >= self.health_monitor.failure_threshold
                 ]
-                if tunnels_to_recover or et_to_recover or ports_to_recover:
+                pq_to_recover = [
+                    name for name, cnt in self.paqet_failures.items()
+                    if cnt >= self.health_monitor.failure_threshold
+                ]
+                if tunnels_to_recover or et_to_recover or pq_to_recover or ports_to_recover:
                     logger.warning(
                         f"Recovery needed - L2TPv3: {tunnels_to_recover}, "
-                        f"EasyTier: {et_to_recover}, Ports: {ports_to_recover}"
+                        f"EasyTier: {et_to_recover}, Paqet: {pq_to_recover}, Ports: {ports_to_recover}"
                     )
                     await asyncio.sleep(2)
                     await self.recovery_cycle()

@@ -1,9 +1,12 @@
+export type TunnelEngine = "l2tpv3" | "easytier" | "paqet";
+
 export interface TunnelTelemetry {
   name: string;
-  type: "l2tpv3" | "easytier";
+  type: TunnelEngine;
   interface: string;
   local_ip: string;
   remote_ip: string;
+  role?: string;
   running: boolean;
   reachable: boolean;
   status: string;
@@ -51,12 +54,14 @@ export interface OverviewResponse {
   tunnel_counts?: {
     l2tpv3: number;
     easytier: number;
+    paqet?: number;
   };
   tunnels: TunnelTelemetry[];
   forwards: ForwardItem[];
   services: {
     tunnel: string;
     easytier?: string;
+    paqet?: string;
     forward_daemon: string;
     watchdog: string;
     haproxy: string;

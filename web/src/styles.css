@@ -766,6 +766,10 @@ body {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.seg-control.seg-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .seg-thumb {
   position: absolute;
   top: 3px;
@@ -788,6 +792,17 @@ body {
 .seg-control.seg-3 .seg-thumb {
   width: calc((100% - 6px) / 3);
   transform: translateX(calc(var(--seg-idx, 0) * 100%));
+}
+
+.seg-control.seg-4 .seg-thumb {
+  width: calc((100% - 6px) / 4);
+  transform: translateX(calc(var(--seg-idx, 0) * 100%));
+}
+
+.pill-paqet {
+  background: rgba(16, 185, 129, 0.14);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.38);
 }
 
 .seg-btn {

@@ -1,11 +1,11 @@
 #!/bin/bash
 #
 # VortexL2 Installer
-# L2TPv3 & EasyTier Tunnel Manager for Ubuntu/Debian
+# L2TPv3, EasyTier & Paqet Tunnel Manager for Ubuntu/Debian
 #
 # Usage:
 #   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh)
-#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.7.2
+#   bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.8.0
 #
 
 set -e
@@ -36,7 +36,7 @@ cat << 'EOF'
 EOF
 echo -e "${NC}"
 echo -e "${GREEN}VortexL2 All-in-One Installer${NC}"
-echo -e "${CYAN}L2TPv3 + EasyTier + Web Panel + Port Forwarding${NC}"
+echo -e "${CYAN}L2TPv3 + EasyTier + Paqet + Web Panel + Port Forwarding${NC}"
 echo ""
 
 if [ "$EUID" -ne 0 ]; then
@@ -200,6 +200,51 @@ else
 fi
 
 # ============================================
+# PAQET BINARY SETUP (NON-FATAL DOWNLOAD)
+# ============================================
+echo -e "${YELLOW}Setting up Paqet binary...${NC}"
+case "$ARCH" in
+    x86_64|amd64)
+        PAQET_ARCH="amd64"
+        ;;
+    armv7l|armhf)
+        PAQET_ARCH="arm32"
+        ;;
+    aarch64|arm64)
+        PAQET_ARCH="arm64"
+        ;;
+    *)
+        PAQET_ARCH=""
+        ;;
+esac
+
+if [ -n "$PAQET_ARCH" ]; then
+    PAQET_VER=$(curl -fsSL "https://api.github.com/repos/hanselime/paqet/releases/latest" 2>/dev/null | grep -m1 '"tag_name"' | sed -E 's/.*"([^"]+)".*/\1/' || true)
+    if [ -z "$PAQET_VER" ]; then
+        PAQET_VER="v1.0.0-alpha.22"
+    fi
+    PAQET_URL="https://github.com/hanselime/paqet/releases/download/${PAQET_VER}/paqet-linux-${PAQET_ARCH}-${PAQET_VER}.tar.gz"
+    PAQET_TMP=$(mktemp -d)
+    if curl -fsSL "$PAQET_URL" | tar -xz -C "$PAQET_TMP" 2>/dev/null; then
+        PAQET_FOUND=$(find "$PAQET_TMP" -type f -name 'paqet_linux_*' | head -n1 || true)
+        if [ -n "$PAQET_FOUND" ]; then
+            systemctl stop 'vortexl2-paqet-*.service' 2>/dev/null || true
+            pkill -9 -x paqet 2>/dev/null || true
+            cp "$PAQET_FOUND" /usr/local/bin/paqet
+            chmod +x /usr/local/bin/paqet
+            echo -e "${GREEN}✓ Paqet binary installed (${PAQET_ARCH} ${PAQET_VER})${NC}"
+        else
+            echo -e "${YELLOW}⚠ Warning: Paqet archive did not contain expected binary; you can install it later from the Web Panel.${NC}"
+        fi
+    else
+        echo -e "${YELLOW}⚠ Warning: Could not download Paqet (${PAQET_VER}); install later via Web Panel or CLI.${NC}"
+    fi
+    rm -rf "$PAQET_TMP"
+else
+    echo -e "${YELLOW}⚠ Warning: Paqet not available for architecture ${ARCH}${NC}"
+fi
+
+# ============================================
 # PYTHON & WEB PANEL DEPENDENCIES
 # ============================================
 echo -e "${YELLOW}[5/6] Installing Python & Web Panel dependencies...${NC}"
@@ -245,7 +290,7 @@ chmod +x /usr/local/bin/vortexl2-dns-check
 
 echo "$INSTALL_VERSION" > "$INSTALL_DIR/.version"
 
-mkdir -p "$CONFIG_DIR" "$CONFIG_DIR/tunnels" /var/lib/vortexl2 /var/log/vortexl2 /etc/vortexl2/haproxy
+mkdir -p "$CONFIG_DIR" "$CONFIG_DIR/tunnels" "$CONFIG_DIR/paqet" /var/lib/vortexl2 /var/log/vortexl2 /etc/vortexl2/haproxy
 chmod 700 "$CONFIG_DIR"
 chmod 755 /var/lib/vortexl2 /var/log/vortexl2
 
@@ -296,7 +341,7 @@ echo -e "${YELLOW}Starting VortexL2 services...${NC}"
 systemctl restart vortexl2-tunnel.service 2>/dev/null || systemctl start vortexl2-tunnel.service 2>/dev/null || true
 echo -e "${GREEN}  ✓ vortexl2-tunnel service started${NC}"
 
-for service in /etc/systemd/system/vortexl2-easytier-*.service; do
+for service in /etc/systemd/system/vortexl2-easytier-*.service /etc/systemd/system/vortexl2-paqet-*.service; do
     if [ -f "$service" ]; then
         svc_name=$(basename "$service")
         systemctl restart "$svc_name" 2>/dev/null || true
@@ -320,7 +365,7 @@ fi
 echo ""
 echo -e "${GREEN}============================================${NC}"
 echo -e "${GREEN}  VortexL2 ${INSTALL_VERSION} Installation Complete!${NC}"
-echo -e "${GREEN}  Engines: L2TPv3 + EasyTier (Simultaneous)${NC}"
+echo -e "${GREEN}  Engines: L2TPv3 + EasyTier + Paqet (Simultaneous)${NC}"
 echo -e "${GREEN}  Web Panel + Port Forwarding Ready${NC}"
 echo -e "${GREEN}============================================${NC}"
 echo ""
@@ -328,7 +373,7 @@ echo -e "${CYAN}Next steps:${NC}"
 echo -e "  1. Interactive TUI:  ${GREEN}sudo vortexl2${NC}"
 echo -e "  2. Web Panel (CLI):  ${GREEN}sudo vortexl2 web${NC}  (change port: ${GREEN}sudo vortexl2 web-port 9090${NC})"
 echo -e "  3. Web Panel (24/7): ${GREEN}sudo systemctl enable --now vortexl2-web.service${NC}"
-echo -e "  4. Create L2TPv3 & EasyTier tunnels simultaneously from Web Panel or TUI"
+echo -e "  4. Create L2TPv3, EasyTier & Paqet tunnels simultaneously from Web Panel or TUI"
 echo ""
 echo -e "${RED}Security Note:${NC}"
 echo -e "  • L2TPv3 has NO built-in encryption (use IPsec/WireGuard or TLS inside)."

@@ -1,5 +1,5 @@
 import React from "react";
-import { TunnelTelemetry } from "../api";
+import { TunnelEngine, TunnelTelemetry } from "../api";
 
 interface Props {
   tunnels: TunnelTelemetry[];
@@ -7,7 +7,7 @@ interface Props {
   publicIp: string | null;
   thisServerLabel: string;
   noTunnelsLabel: string;
-  onSelectTunnel?: (name: string, type: "l2tpv3" | "easytier") => void;
+  onSelectTunnel?: (name: string, type: TunnelEngine) => void;
 }
 
 export const LiveTopologyMap: React.FC<Props> = ({
@@ -84,7 +84,8 @@ export const LiveTopologyMap: React.FC<Props> = ({
           const dotColor = tun.reachable ? "#34d399" : tun.running ? "#fbbf24" : "#fb7185";
           const midX = 0.25 * startX + 0.5 * ctrlX + 0.25 * (x - 20);
           const midY = 0.25 * startY + 0.5 * ctrlY + 0.25 * y;
-          const typeTag = tun.type === "easytier" ? "ET" : "L2TP";
+          const typeTag =
+            tun.type === "easytier" ? "ET" : tun.type === "paqet" ? "PQ" : "L2TP";
 
           return (
             <g

@@ -190,7 +190,7 @@ def show_main_menu() -> str:
     for opt, desc in menu_items:
         table.add_row(f"[{opt}]", desc)
 
-    console.print(Panel(table, title="[bold white]VortexL2 Main Menu (L2TPv3 + EasyTier)[/]", border_style="blue"))
+    console.print(Panel(table, title="[bold white]VortexL2 Main Menu (L2TPv3 + EasyTier + Paqet)[/]", border_style="blue"))
     return Prompt.ask("\n[bold cyan]Select option[/]", default="0")
 
 
@@ -199,6 +199,7 @@ def prompt_tunnel_type() -> Optional[str]:
     console.print("\n[bold white]Select Tunnel Type:[/]")
     console.print("  [bold cyan][1][/] [cyan]L2TPv3[/]   - Kernel L2TP Ethernet tunnel")
     console.print("  [bold cyan][2][/] [magenta]EasyTier[/] - Encrypted Mesh VPN tunnel")
+    console.print("  [bold cyan][3][/] [green]Paqet[/]    - Raw-packet TCP/KCP tunnel (pcap)")
     console.print("  [bold cyan][0][/] Cancel")
 
     choice = Prompt.ask("\n[bold cyan]Select tunnel type[/]", default="1")
@@ -206,6 +207,8 @@ def prompt_tunnel_type() -> Optional[str]:
         return "l2tpv3"
     elif choice == "2":
         return "easytier"
+    elif choice == "3":
+        return "paqet"
     return None
 
 

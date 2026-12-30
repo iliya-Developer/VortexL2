@@ -1,8 +1,8 @@
 # VortexL2
 
-**L2TPv3 & EasyTier Tunnel Manager for Ubuntu/Debian**
+**L2TPv3, EasyTier & Paqet Tunnel Manager for Ubuntu/Debian**
 
-A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mesh tunnels with **HAProxy**, **Socat**, and kernel-speed **nftables** TCP/UDP port forwarding.
+A modular CLI/TUI & Web Panel tool for managing multi-tunnel **L2TPv3**, **EasyTier**, and **Paqet** (raw-packet TCP/KCP) tunnels with **HAProxy**, **Socat**, and kernel-speed **nftables** TCP/UDP port forwarding.
 
 ```
  __      __        _            _     ___  
@@ -11,19 +11,20 @@ A modular CLI/TUI tool for managing multi-tunnel **L2TPv3** and **EasyTier** mes
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.7.2
+                                    v4.8.0
 ```
 
 ## ✨ Features
 
-- 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Cross-OS responsive web UI with fluid sliding drawers/tabs, real-time throughput chart, live topology map, simultaneous L2TPv3 + EasyTier management, Tunnel Compatibility Tester, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
+- 🪟 **Liquid Glass Web Control Panel (`vortexl2 web`)**: Cross-OS responsive web UI with fluid sliding drawers/tabs, real-time throughput chart, live topology map, simultaneous L2TPv3 + EasyTier + Paqet management, Tunnel Compatibility Tester, TCP/UDP port forwards, DNS scanner, Watchdog/Cron controls, and live logs
 - 🧪 **Two-Way Tunnel Compatibility & Speed Tester (`vortexl2 test` / `probe-listen`)**: Probe a remote server IP across **L2TPv3 (IP Proto 115 & UDP)** and **EasyTier (`tcp`/`udp`/`ws`/`wss`/`wg`)** with up to 1000 packets, latency, jitter, packet loss, **bidirectional bandwidth speed test (↓ RX / ↑ TX Mbps)** on all passing transports, automatic best-tunnel recommendation, and 1-click prefilled tunnel creation (plus one-way ICMP/TCP fallback when no listener is active)
-- 🔧 **Unified Rich TUI**: Manage both **L2TPv3** and **EasyTier** tunnels simultaneously from one menu — choose tunnel type when creating a tunnel, with **Edit Tunnel** support
+- 🔧 **Unified Rich TUI**: Manage **L2TPv3**, **EasyTier**, and **Paqet** tunnels simultaneously from one menu — choose tunnel type when creating a tunnel, with **Edit Tunnel** support
 - 📊 **Live Monitor (`rich.live`)**: Real-time RX/TX Mbps throughput, ping latency, total traffic, and active port connections across all tunnels
 - 🤖 **Non-Interactive CLI**: `vortexl2 status --json`, `vortexl2 list --json`, `vortexl2 test <ip> --json`, `vortexl2 probe-listen`, `vortexl2 restart [name|all|forwards]`, `vortexl2 monitor`
-- 🌐 **Simultaneous Dual Tunnel Engines:**
+- 🌐 **Simultaneous Triple Tunnel Engines:**
   - **L2TPv3** (IP or UDP encapsulation, automatic unique `/30` subnets & tunnel/session IDs)
   - **EasyTier** (multi-tunnel with isolated RPC portals, selectable transport `tcp`/`udp`/`ws`/`wss`/`wg`, backup peers & relay node `-e`, optional encryption toggle, `--latency-first`, custom MTU)
+  - **Paqet** (`hanselime/paqet` raw-packet TCP/KCP/smux proxy tunnel with auto-detected interface/IP/gateway MAC, comment-tagged `raw NOTRACK` + `mangle RST DROP` iptables rules on server, built-in client SOCKS5 proxy and TCP/UDP port forwards, 1-click binary installer)
 - 🚀 **Three Port Forwarding Engines:**
   - **nftables** — Kernel-speed **TCP & UDP** NAT forwarding
   - **Socat** — Per-port **TCP & UDP** systemd services
@@ -43,15 +44,16 @@ bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/
 The installer automatically sets up **all prerequisites** in one step (no prompts):
 - **L2TPv3** kernel modules (`l2tp_core`, `l2tp_netlink`, `l2tp_eth`)
 - **EasyTier** binaries (`easytier-core`, `easytier-cli`)
+- **Paqet** binary (`/usr/local/bin/paqet`, downloaded automatically from GitHub Releases or 1-click from Web Panel)
 - **Port Forwarding** engines (`nftables`, `socat`, `haproxy`)
 - **Web Control Panel** (`fastapi`, `uvicorn`, `vortexl2-web.service`)
 
-Both **L2TPv3** and **EasyTier** run simultaneously — simply choose the tunnel type when creating a tunnel in the Web Panel or TUI.
+**L2TPv3**, **EasyTier**, and **Paqet** run simultaneously — simply choose the tunnel type when creating a tunnel in the Web Panel or TUI.
 
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.7.2
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.8.0
 ```
 
 ## 🚀 Quick Start
@@ -69,8 +71,8 @@ sudo vortexl2 monitor         # Real-time traffic & ping dashboard
 ```
 
 ### Creating & Managing Tunnels
-1. **Create Tunnel** → Choose **L2TPv3** or **EasyTier**, select `IRAN` or `KHAREJ`, and configure endpoints (unique subnets, ports & IDs are auto-allocated)
-2. **Port Forwards** → Choose `nftables` (TCP/UDP), `socat` (TCP/UDP), or `haproxy` (TCP) and forward ports to any L2TPv3 or EasyTier tunnel simultaneously
+1. **Create Tunnel** → Choose **L2TPv3**, **EasyTier**, or **Paqet**, select `IRAN` or `KHAREJ`, and configure endpoints (unique subnets, ports & IDs are auto-allocated; Paqet auto-detects interface, IP, and gateway MAC)
+2. **Port Forwards** → Choose `nftables` (TCP/UDP), `socat` (TCP/UDP), or `haproxy` (TCP) and forward ports to any L2TPv3 or EasyTier tunnel simultaneously (Paqet uses its own built-in SOCKS5 proxy and TCP/UDP forward rules in its tunnel config)
 3. **Edit / Restart / Watchdog / DNS** directly from the Web Panel or unified TUI menu
 
 ## 📋 Multi-Tunnel Configuration Example (L2TPv3)
@@ -87,6 +89,7 @@ sudo vortexl2 monitor         # Real-time traffic & ping dashboard
 ```bash
 sudo systemctl status vortexl2-tunnel          # L2TPv3
 sudo systemctl status vortexl2-easytier-*      # EasyTier
+sudo systemctl status vortexl2-paqet-*         # Paqet
 sudo systemctl status vortexl2-forward-daemon  # Port forwarding daemon
 sudo systemctl status vortexl2-watchdog        # Health watchdog
 
@@ -103,6 +106,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/
 
 - **L2TPv3**: No built-in encryption. Use IPsec/WireGuard or encrypted inner protocols (TLS/SSH).
 - **EasyTier**: Encrypted by default (change the default `Network Secret` to a strong key).
+- **Paqet**: Encrypted via KCP cipher block (default `aes`) with a random shared `KCP Secret Key`. Avoid standard server ports (`22`, `53`, `80`, `443`, `8080`) because the server's `mangle OUTPUT RST DROP` rule affects outgoing packets on that source port.
 
 ## 📄 License
 

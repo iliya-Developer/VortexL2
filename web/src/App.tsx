@@ -32,6 +32,7 @@ import {
   formatUptime,
   OverviewResponse,
   ProbeListenerStatus,
+  TunnelEngine,
   TunnelTestReport,
 } from "./api";
 import { t } from "./i18n";
@@ -67,15 +68,16 @@ export function App() {
   const [history, setHistory] = useState<TrafficPoint[]>([]);
   const [l2tpTunnels, setL2tpTunnels] = useState<Record<string, any>[]>([]);
   const [etTunnels, setEtTunnels] = useState<Record<string, any>[]>([]);
-  const [tunnelFilter, setTunnelFilter] = useState<"all" | "l2tpv3" | "easytier">("all");
+  const [paqetTunnels, setPaqetTunnels] = useState<Record<string, any>[]>([]);
+  const [tunnelFilter, setTunnelFilter] = useState<"all" | TunnelEngine>("all");
   const [collapsedPeers, setCollapsedPeers] = useState<Record<string, boolean>>({});
 
   // Modals
   const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
-  const [tunnelModalMode, setTunnelModalMode] = useState<"l2tpv3" | "easytier">("l2tpv3");
+  const [tunnelModalMode, setTunnelModalMode] = useState<TunnelEngine>("l2tpv3");
   const [editTunnelObj, setEditTunnelObj] = useState<Record<string, any> | null>(null);
   const [tunnelPrefill, setTunnelPrefill] = useState<TunnelPrefill | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<{ name: string; mode: "l2tpv3" | "easytier" } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ name: string; mode: TunnelEngine } | null>(null);
 
   // Forwards form
   const [fwdTunnel, setFwdTunnel] = useState("");
@@ -167,8 +169,9 @@ export function App() {
       const totalRx = data.tunnels.reduce((s, x) => s + (x.rx_mbps || 0), 0);
       const totalTx = data.tunnels.reduce((s, x) => s + (x.tx_mbps || 0), 0);
       setHistory((prev) => [...prev.slice(-29), { time: data.timestamp, rxMbps: totalRx, txMbps: totalTx }]);
-      if (data.tunnels.length > 0) {
-        setFwdTunnel((prev) => prev || data.tunnels[0].name);
+      const fwdEligible = data.tunnels.filter((x) => x.type !== "paqet");
+      if (fwdEligible.length > 0) {
+        setFwdTunnel((prev) => (prev && fwdEligible.some((x) => x.name === prev) ? prev : fwdEligible[0].name));
       }
     } catch (err: any) {
       if (String(err.message).includes("401") || String(err.message).includes("Authentication")) {
@@ -179,12 +182,14 @@ export function App() {
 
   const refreshTunnels = useCallback(async () => {
     try {
-      const [etRes, l2Res] = await Promise.all([
+      const [etRes, l2Res, pqRes] = await Promise.all([
         apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/easytier").catch(() => ({ tunnels: [] })),
         apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/l2tpv3").catch(() => ({ tunnels: [] })),
+        apiFetch<{ tunnels: Record<string, any>[] }>("/api/tunnels/paqet").catch(() => ({ tunnels: [] })),
       ]);
       setEtTunnels(etRes.tunnels || []);
       setL2tpTunnels(l2Res.tunnels || []);
+      setPaqetTunnels(pqRes.tunnels || []);
     } catch {
       // ignore
     }
@@ -297,7 +302,7 @@ export function App() {
     }
   };
 
-  const handleRestartTunnel = async (name: string, mode: "l2tpv3" | "easytier") => {
+  const handleRestartTunnel = async (name: string, mode: TunnelEngine) => {
     try {
       const res = await apiFetch<{ message: string }>(`/api/tunnels/${mode}/${encodeURIComponent(name)}/restart`, {
         method: "POST",
@@ -305,6 +310,17 @@ export function App() {
       pushToast("positive", res.message);
       await refreshOverview();
       await refreshTunnels();
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    }
+  };
+
+  const handlePingPaqet = async (name: string) => {
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>(`/api/tunnels/paqet/${encodeURIComponent(name)}/ping`, {
+        method: "POST",
+      });
+      pushToast(res.ok ? "positive" : "warning", res.message);
     } catch (err: any) {
       pushToast("negative", err.message);
     }
@@ -328,7 +344,8 @@ export function App() {
 
   const handleAddForwards = async (e: React.FormEvent) => {
     e.preventDefault();
-    const targetTunnel = fwdTunnel || overview?.tunnels[0]?.name;
+    const fwdTunnels = (overview?.tunnels || []).filter((x) => x.type !== "paqet");
+    const targetTunnel = fwdTunnel || fwdTunnels[0]?.name;
     if (!targetTunnel) {
       pushToast("negative", "Create a tunnel first");
       return;
@@ -480,7 +497,7 @@ export function App() {
     }
   };
 
-  const openCreateWithPrefill = (prefill: TunnelPrefill | null, fallbackMode: "l2tpv3" | "easytier" = "easytier") => {
+  const openCreateWithPrefill = (prefill: TunnelPrefill | null, fallbackMode: TunnelEngine = "easytier") => {
     setEditTunnelObj(null);
     setTunnelPrefill(prefill);
     setTunnelModalMode(prefill?.mode || fallbackMode);
@@ -658,6 +675,7 @@ export function App() {
 
   const l2tpCount = overview?.tunnel_counts?.l2tpv3 ?? l2tpTunnels.length;
   const etCount = overview?.tunnel_counts?.easytier ?? etTunnels.length;
+  const pqCount = overview?.tunnel_counts?.paqet ?? paqetTunnels.length;
   const activeNavIdx = Math.max(0, navItems.findIndex((x) => x.id === tab));
 
   const renderSidebarContent = (isMobile = false) => (
@@ -669,7 +687,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">{t.appTitle}</div>
-            <div className="brand-sub mono">v{overview?.version || "4.4.0"}</div>
+            <div className="brand-sub mono">v{overview?.version || "4.8.0"}</div>
           </div>
         </div>
         {isMobile && (
@@ -682,6 +700,7 @@ export function App() {
       <div style={{ marginBottom: 12, paddingInline: 4, display: "flex", gap: 6, flexWrap: "wrap" }}>
         <span className="pill pill-udp mono">L2TPv3 · {l2tpCount}</span>
         <span className="pill pill-accent mono">ET · {etCount}</span>
+        <span className="pill pill-paqet mono">PQ · {pqCount}</span>
         <span className="pill pill-neutral mono">{(overview?.forward_mode || "none").toUpperCase()}</span>
       </div>
 
@@ -716,15 +735,16 @@ export function App() {
     </>
   );
 
-  const allTunnelCards: Array<Record<string, any> & { _type: "l2tpv3" | "easytier" }> = [
-    ...l2tpTunnels.map((x): Record<string, any> & { _type: "l2tpv3" | "easytier" } => ({ ...x, _type: "l2tpv3" })),
-    ...etTunnels.map((x): Record<string, any> & { _type: "l2tpv3" | "easytier" } => ({ ...x, _type: "easytier" })),
+  const allTunnelCards: Array<Record<string, any> & { _type: TunnelEngine }> = [
+    ...l2tpTunnels.map((x): Record<string, any> & { _type: TunnelEngine } => ({ ...x, _type: "l2tpv3" })),
+    ...etTunnels.map((x): Record<string, any> & { _type: TunnelEngine } => ({ ...x, _type: "easytier" })),
+    ...paqetTunnels.map((x): Record<string, any> & { _type: TunnelEngine } => ({ ...x, _type: "paqet" })),
   ].sort((a, b) => String(a.name).localeCompare(String(b.name)));
   const filteredTunnelCards =
     tunnelFilter === "all"
       ? allTunnelCards
       : allTunnelCards.filter((x) => x._type === tunnelFilter);
-  const filterIdx = tunnelFilter === "all" ? 0 : tunnelFilter === "l2tpv3" ? 1 : 2;
+  const filterIdx = tunnelFilter === "all" ? 0 : tunnelFilter === "l2tpv3" ? 1 : tunnelFilter === "easytier" ? 2 : 3;
 
   const host = overview?.host;
   const peakMbps = history.reduce((m, p) => Math.max(m, p.rxMbps + p.txMbps), 0);
@@ -753,7 +773,7 @@ export function App() {
               <Menu size={17} />
             </button>
             <span style={{ fontWeight: 700 }}>{t.appTitle}</span>
-            <span className="pill pill-accent mono">L2TP + ET</span>
+            <span className="pill pill-accent mono">L2TP + ET + PQ</span>
           </div>
           <button
             type="button"
@@ -907,6 +927,7 @@ export function App() {
                     { label: "Watchdog", state: overview?.services.watchdog || "inactive" },
                     { label: "L2TPv3 Service", state: overview?.services.tunnel || "inactive" },
                     { label: "EasyTier Mesh", state: overview?.services.easytier || "inactive" },
+                    { label: "Paqet Engine", state: overview?.services.paqet || "inactive" },
                     { label: "HAProxy", state: overview?.services.haproxy || "inactive" },
                   ].map((svc) => (
                     <div key={svc.label} className="service-row">
@@ -937,7 +958,7 @@ export function App() {
                   thisServerLabel={t.thisServer}
                   noTunnelsLabel={t.noTunnels}
                   onSelectTunnel={(tunName, tunType) => {
-                    const list = tunType === "easytier" ? etTunnels : l2tpTunnels;
+                    const list = tunType === "easytier" ? etTunnels : tunType === "paqet" ? paqetTunnels : l2tpTunnels;
                     const found = list.find((x) => x.name === tunName);
                     if (found) {
                       setEditTunnelObj(found);
@@ -983,7 +1004,7 @@ export function App() {
                               </div>
                             </td>
                             <td>
-                              <span className={`pill ${tun.type === "easytier" ? "pill-accent" : "pill-udp"} mono`} style={{ height: 20, fontSize: 10 }}>
+                              <span className={`pill ${tun.type === "easytier" ? "pill-accent" : tun.type === "paqet" ? "pill-paqet" : "pill-udp"} mono`} style={{ height: 20, fontSize: 10 }}>
                                 {(tun.type || "l2tpv3").toUpperCase()}
                               </span>
                             </td>
@@ -1030,7 +1051,7 @@ export function App() {
                 </div>
                 <div className="header-actions">
                   <div
-                    className="seg-control seg-3"
+                    className="seg-control seg-4"
                     role="group"
                     aria-label={t.engineLabel}
                     style={{ "--seg-idx": filterIdx } as React.CSSProperties}
@@ -1066,6 +1087,16 @@ export function App() {
                         {etTunnels.length}
                       </span>
                     </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${tunnelFilter === "paqet" ? "active" : ""}`}
+                      onClick={() => setTunnelFilter("paqet")}
+                    >
+                      <span>Paqet</span>
+                      <span className="pill pill-neutral num" style={{ height: 18, paddingInline: 6, fontSize: 10.5 }}>
+                        {paqetTunnels.length}
+                      </span>
+                    </button>
                   </div>
                   <button
                     type="button"
@@ -1073,7 +1104,9 @@ export function App() {
                     onClick={() => {
                       setEditTunnelObj(null);
                       setTunnelPrefill(null);
-                      setTunnelModalMode(tunnelFilter === "easytier" ? "easytier" : "l2tpv3");
+                      setTunnelModalMode(
+                        tunnelFilter === "easytier" ? "easytier" : tunnelFilter === "paqet" ? "paqet" : "l2tpv3"
+                      );
                       setTunnelModalOpen(true);
                     }}
                   >
@@ -1100,12 +1133,19 @@ export function App() {
                           <div>
                             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                               <span style={{ fontSize: 16, fontWeight: 700 }}>{tun.name}</span>
-                              <span className={`pill ${ttype === "easytier" ? "pill-accent" : "pill-udp"} mono`} style={{ height: 20, fontSize: 10 }}>
+                              <span className={`pill ${ttype === "easytier" ? "pill-accent" : ttype === "paqet" ? "pill-paqet" : "pill-udp"} mono`} style={{ height: 20, fontSize: 10 }}>
                                 {ttype.toUpperCase()}
                               </span>
+                              {ttype === "paqet" && (
+                                <span className="pill pill-neutral mono" style={{ height: 20, fontSize: 10 }}>
+                                  {String(tun.role || "client").toUpperCase()}
+                                </span>
+                              )}
                             </div>
                             <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                              {tun.interface_name !== tun.name
+                              {ttype === "paqet"
+                                ? `${tun.interface || "eth0"} · ${tun.local_ip || "-"}`
+                                : tun.interface_name !== tun.name
                                 ? tun.interface_name
                                 : tun.hostname && tun.hostname !== tun.name
                                 ? tun.hostname
@@ -1120,30 +1160,55 @@ export function App() {
                         </span>
                       </div>
 
-                      <div className="grid grid-2" style={{ gap: 10, fontSize: 12.5 }}>
-                        <div>
-                          <div style={{ color: "var(--ink-muted)" }}>Local</div>
-                          <div className="mono">{tun.interface_ip || tun.local_ip}</div>
-                        </div>
-                        <div>
-                          <div style={{ color: "var(--ink-muted)" }}>Remote / Peer</div>
-                          <div className="mono">{tun.remote_ip || tun.peer_ip || "-"}</div>
-                        </div>
-                        <div>
-                          <div style={{ color: "var(--ink-muted)" }}>Forward Target</div>
-                          <div className="mono">{tun.remote_forward_ip || "-"}</div>
-                        </div>
-                        <div>
-                          <div style={{ color: "var(--ink-muted)" }}>Transport</div>
-                          <div className="mono">
-                            {ttype === "easytier"
-                              ? `${String(tun.protocol || "tcp").toUpperCase()}:${tun.port}`
-                              : tun.encap_type === "udp"
-                              ? `UDP:${tun.udp_port}`
-                              : "IP"}
+                      {ttype === "paqet" ? (
+                        <div className="grid grid-2" style={{ gap: 10, fontSize: 12.5 }}>
+                          <div>
+                            <div style={{ color: "var(--ink-muted)" }}>{tun.role === "server" ? "Listen" : "Server"}</div>
+                            <div className="mono">{tun.role === "server" ? `:${tun.port}` : (tun.server_addr || "-")}</div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--ink-muted)" }}>KCP / Cipher</div>
+                            <div className="mono">{`${tun.kcp_mode || "fast"} / ${tun.kcp_block || "aes"}`}</div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--ink-muted)" }}>Connections / MTU</div>
+                            <div className="mono">{`${tun.conn || 1} conn · ${tun.mtu || 1350}B`}</div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--ink-muted)" }}>{tun.role === "server" ? "iptables" : "SOCKS5 / Forwards"}</div>
+                            <div className="mono">
+                              {tun.role === "server"
+                                ? (tun.auto_iptables !== false ? "Auto NOTRACK+RST" : "Manual")
+                                : `${tun.socks5_enabled !== false ? (tun.socks5_listen || "127.0.0.1:1080") : "off"} · ${(tun.forward_rules || []).length} fwd`}
+                            </div>
                           </div>
                         </div>
-                      </div>
+                      ) : (
+                        <div className="grid grid-2" style={{ gap: 10, fontSize: 12.5 }}>
+                          <div>
+                            <div style={{ color: "var(--ink-muted)" }}>Local</div>
+                            <div className="mono">{tun.interface_ip || tun.local_ip}</div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--ink-muted)" }}>Remote / Peer</div>
+                            <div className="mono">{tun.remote_ip || tun.peer_ip || "-"}</div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--ink-muted)" }}>Forward Target</div>
+                            <div className="mono">{tun.remote_forward_ip || "-"}</div>
+                          </div>
+                          <div>
+                            <div style={{ color: "var(--ink-muted)" }}>Transport</div>
+                            <div className="mono">
+                              {ttype === "easytier"
+                                ? `${String(tun.protocol || "tcp").toUpperCase()}:${tun.port}`
+                                : tun.encap_type === "udp"
+                                ? `UDP:${tun.udp_port}`
+                                : "IP"}
+                            </div>
+                          </div>
+                        </div>
+                      )}
 
                       {ttype === "easytier" && (tun.backup_peers?.length > 0 || tun.external_node) && (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -1199,6 +1264,25 @@ export function App() {
                       )}
 
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: "auto" }}>
+                        {ttype === "paqet" && tun.role === "client" && (
+                          <button type="button" className="btn btn-sm" onClick={() => handlePingPaqet(tun.name)}>
+                            <Radar size={13} />
+                            <span>Ping</span>
+                          </button>
+                        )}
+                        {ttype === "paqet" && tun.role === "server" && tun.iptables_rules && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              copyToClipboard(String(tun.iptables_rules));
+                              pushToast("positive", "Copied Paqet iptables rules");
+                            }}
+                          >
+                            <Copy size={13} />
+                            <span>iptables</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-sm"
@@ -1303,10 +1387,10 @@ export function App() {
                     <label className="field-label">{t.tunnelLabel}</label>
                     <select
                       className="select"
-                      value={fwdTunnel || overview?.tunnels[0]?.name || ""}
+                      value={fwdTunnel || (overview?.tunnels || []).find((x) => x.type !== "paqet")?.name || ""}
                       onChange={(e) => setFwdTunnel(e.target.value)}
                     >
-                      {(overview?.tunnels || []).map((tun) => (
+                      {(overview?.tunnels || []).filter((tun) => tun.type !== "paqet").map((tun) => (
                         <option key={tun.name} value={tun.name}>
                           {tun.name} [{(tun.type || "l2tpv3").toUpperCase()}] ({tun.remote_ip})
                         </option>
