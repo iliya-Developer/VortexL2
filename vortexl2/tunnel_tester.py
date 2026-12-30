@@ -766,7 +766,8 @@ class ProbeServer:
                 if len(parts) >= 2 and parts[0] == self.token:
                     cmd = parts[1]
                     if cmd == "HELLO":
-                        reply = RAW_L2TP_PREFIX + b"HELLO_OK:speed=1"
+                        caps = f"raw115={int(self.raw_ip_supported)},tls={int(self.tls_supported)},paqet={int(self.raw_tcp_supported)},speed=1"
+                        reply = RAW_L2TP_PREFIX + f"HELLO_OK:{caps}".encode("utf-8")
                         self._raw_sock.sendto(reply, (addr[0], 0))
                     elif cmd == "UP_START" and len(parts) >= 3:
                         run_id = parts[2]
@@ -880,7 +881,7 @@ class ProbeServer:
             try:
                 body = payload[len(RAW_PAQET_PREFIX):len(RAW_PAQET_PREFIX) + 128].decode("utf-8", errors="ignore")
                 parts = body.split(":", 6)
-                if len(parts) < 2 or parts[0] != self.token:
+                if len(parts) < 2:
                     continue
                 cmd = parts[1]
                 src_ip_opt = local_ip_cache.get(addr[0])
@@ -895,8 +896,14 @@ class ProbeServer:
                     seg = _build_tcp_pa_segment(reply_src_ip, addr[0], self.bound_port, src_port, reply_payload)
                     self._raw_tcp_sock.sendto(seg, (addr[0], 0))
 
+                if parts[0] != self.token:
+                    if cmd == "HELLO":
+                        _send_reply(RAW_PAQET_PREFIX + b"AUTH_ERR")
+                    continue
+
                 if cmd == "HELLO":
-                    _send_reply(RAW_PAQET_PREFIX + b"HELLO_OK:speed=1")
+                    caps = f"raw115={int(self.raw_ip_supported)},tls={int(self.tls_supported)},paqet={int(self.raw_tcp_supported)},speed=1"
+                    _send_reply(RAW_PAQET_PREFIX + f"HELLO_OK:{caps}".encode("utf-8"))
                 elif cmd == "UP_START" and len(parts) >= 3:
                     run_id = parts[2]
                     now = time.perf_counter()
@@ -1139,11 +1146,21 @@ def _probe_udp_hello(target_ip: str, port: int, token: str, timeout_sec: float =
         sock.close()
 
 
-def _probe_raw_hello(target_ip: str, token: str, timeout_sec: float = 2.0) -> Tuple[bool, bool]:
+def _parse_hello_caps(meta: str, default_raw115: bool = False, default_paqet: bool = False) -> Dict[str, bool]:
+    return {
+        "raw115": True if default_raw115 else ("raw115=1" in meta),
+        "tls": "tls=1" in meta,
+        "paqet": True if default_paqet else ("paqet=1" in meta),
+        "speed": "speed=1" in meta,
+    }
+
+
+def _probe_raw_hello(target_ip: str, token: str, timeout_sec: float = 2.0) -> Tuple[bool, Dict[str, bool]]:
+    caps = {"raw115": False, "tls": False, "paqet": False, "speed": False}
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, 115)
     except Exception:
-        return False, False
+        return False, caps
     sock.settimeout(timeout_sec)
     try:
         sock.sendto(RAW_L2TP_PREFIX + f"{token}:HELLO".encode("utf-8"), (target_ip, 0))
@@ -1157,12 +1174,71 @@ def _probe_raw_hello(target_ip: str, token: str, timeout_sec: float = 2.0) -> Tu
             ihl = (data[0] & 0x0F) * 4
             payload = data[ihl:]
             if payload.startswith(expected):
-                return True, (b"speed=1" in payload)
+                meta = payload[len(RAW_L2TP_PREFIX):].decode("utf-8", errors="ignore")
+                return True, _parse_hello_caps(meta, default_raw115=True)
     except Exception:
-        return False, False
+        return False, caps
     finally:
         sock.close()
-    return False, False
+    return False, caps
+
+
+def _probe_raw_paqet_hello(
+    target_ip: str,
+    port: int,
+    token: str,
+    timeout_sec: float = 2.0,
+) -> Tuple[bool, Dict[str, bool], Optional[str]]:
+    """Fallback HELLO over unsolicited raw TCP PSH+ACK (Paqet wire pattern)."""
+    caps = {"raw115": False, "tls": False, "paqet": False, "speed": False}
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP)
+    except Exception as exc:
+        return False, caps, str(exc)
+
+    src_ip = _get_local_ipv4_for_target(target_ip)
+    client_port = secrets.randbelow(20000) + 40000
+    if client_port == port:
+        client_port += 1
+
+    expected_ok = RAW_PAQET_PREFIX + b"HELLO_OK"
+    expected_err = RAW_PAQET_PREFIX + b"AUTH_ERR"
+    hello_seg = _build_tcp_pa_segment(
+        src_ip,
+        target_ip,
+        client_port,
+        port,
+        RAW_PAQET_PREFIX + f"{token}:HELLO".encode("utf-8"),
+        seq=1,
+    )
+    try:
+        for _ in range(2):
+            sock.sendto(hello_seg, (target_ip, 0))
+            deadline = time.perf_counter() + max(0.3, min(1.0, timeout_sec))
+            while time.perf_counter() < deadline:
+                sock.settimeout(max(0.05, deadline - time.perf_counter()))
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    break
+                if addr[0] != target_ip:
+                    continue
+                parsed = _parse_ipv4_tcp_packet(data)
+                if parsed is None:
+                    continue
+                sp, dp, _fl, pay = parsed
+                if sp != port or dp != client_port:
+                    continue
+                if pay.startswith(expected_ok):
+                    meta = pay[len(RAW_PAQET_PREFIX):].decode("utf-8", errors="ignore")
+                    return True, _parse_hello_caps(meta, default_paqet=True), None
+                if pay.startswith(expected_err):
+                    return False, caps, "Probe token mismatch between local and remote server"
+    except Exception as exc:
+        return False, caps, str(exc)
+    finally:
+        sock.close()
+    return False, caps, None
 
 
 def _probe_tcp_echo(target_ip: str, port: int, token: str, count: int, timeout_sec: float) -> Dict[str, Any]:
@@ -2344,19 +2420,41 @@ def run_tunnel_test(
         tcp_hello_ok, remote_caps, hello_err = _probe_tcp_hello(target_ip, port, token, timeout_sec=timeout_sec)
         udp_hello_ok = False
         raw_hello_ok = False
+        paqet_hello_ok = False
         if not tcp_hello_ok:
             udp_hello_ok, udp_caps, udp_err = _probe_udp_hello(target_ip, port, token, timeout_sec=timeout_sec)
             if udp_hello_ok:
                 remote_caps = udp_caps
             else:
-                raw_hello_ok, raw_speed = _probe_raw_hello(target_ip, token, timeout_sec=min(2.0, timeout_sec))
+                raw_hello_ok, raw_caps = _probe_raw_hello(target_ip, token, timeout_sec=min(1.5, timeout_sec))
                 if raw_hello_ok:
-                    remote_caps = {"raw115": True, "tls": False, "speed": raw_speed}
-                elif udp_err and "mismatch" in udp_err.lower():
-                    hello_err = udp_err
+                    remote_caps = raw_caps
+                else:
+                    paqet_hello_ok, paqet_caps, pq_err = _probe_raw_paqet_hello(
+                        target_ip,
+                        port,
+                        token,
+                        timeout_sec=min(1.5, timeout_sec),
+                    )
+                    if paqet_hello_ok:
+                        remote_caps = paqet_caps
+                    elif udp_err and "mismatch" in udp_err.lower():
+                        hello_err = udp_err
+                    elif pq_err and "mismatch" in pq_err.lower():
+                        hello_err = pq_err
 
-        listener_ok = tcp_hello_ok or udp_hello_ok or raw_hello_ok
+        listener_ok = tcp_hello_ok or udp_hello_ok or raw_hello_ok or paqet_hello_ok
         diag_summary: Optional[str] = None
+        if paqet_hello_ok and not (tcp_hello_ok or udp_hello_ok or raw_hello_ok):
+            diag_summary = (
+                "Reached remote listener via Raw TCP PSH+ACK (Paqet bypass) while normal "
+                "TCP/UDP/IP-115 HELLO failed — stateful firewall/DPI is likely blocking handshakes."
+            )
+        elif raw_hello_ok and not (tcp_hello_ok or udp_hello_ok):
+            diag_summary = (
+                "Reached remote listener via Raw IP Proto 115 while TCP/UDP HELLO failed — "
+                "check firewall rules for TCP/UDP."
+            )
 
         results: List[Dict[str, Any]] = []
         tcp_ports_checked: List[Dict[str, Any]] = []
@@ -2625,8 +2723,10 @@ def run_tunnel_test(
                     else ""
                 )
                 diag_summary = (
-                    f"Probe port :{port} timed out — blocked by firewall / Cloud Security Group on {target_ip}.{open_hint} "
-                    f"Allow TCP/UDP {port} (and IP Proto 115) on the remote server, or set Listen Port & Probe Port to an open port."
+                    f"Probe port :{port} timed out on TCP, UDP, IP-115, and Raw TCP PSH+ACK (Paqet) — "
+                    f"blocked by firewall / Cloud Security Group on {target_ip}.{open_hint} "
+                    f"Allow TCP/UDP {port} (and IP Proto 115), switch Listen/Probe Port to an open port, "
+                    f"or try Reverse-Connect / EasyTier Relay (-e)."
                 )
             else:
                 diag_summary = f"Remote probe listener unreachable on :{port} ({hello_err or 'no response'})."

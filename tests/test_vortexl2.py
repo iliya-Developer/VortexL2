@@ -885,6 +885,42 @@ def test_easytier_listener_only_mode_and_outbound_stall_diag(isolated_dirs, monk
     assert "reverse-connect" in (rep.get("diag_summary") or "").lower()
 
 
+def test_tunnel_tester_paqet_hello_fallback(tmp_path):
+    import vortexl2.tunnel_tester as tester_mod
+
+    srv = tester_mod.ProbeServer(host="127.0.0.1", port=0, token="pq-tok", cert_dir=tmp_path)
+    ok, msg = srv.start()
+    assert ok, msg
+    try:
+        if not srv.raw_tcp_supported:
+            return
+        # Token mismatch over raw TCP PSH+ACK HELLO must report explicit mismatch
+        ok_bad, _, err_bad = tester_mod._probe_raw_paqet_hello("127.0.0.1", srv.bound_port, "wrong-tok", timeout_sec=0.8)
+        assert ok_bad is False and err_bad and "mismatch" in err_bad.lower()
+
+        # When TCP/UDP/IP-115 HELLO all fail, Paqet raw TCP PSH+ACK HELLO still enters two_way mode
+        with patch.object(tester_mod, "_probe_tcp_hello", return_value=(False, {}, "timed out")), \
+             patch.object(tester_mod, "_probe_udp_hello", return_value=(False, {}, "timed out")), \
+             patch.object(tester_mod, "_probe_raw_hello", return_value=(False, {})):
+            rep = tester_mod.run_tunnel_test(
+                "127.0.0.1",
+                port=srv.bound_port,
+                token="pq-tok",
+                count=2,
+                timeout_sec=0.8,
+                speed_test=True,
+                speed_duration_sec=0.25,
+            )
+        assert rep["mode"] == "two_way"
+        assert "paqet bypass" in (rep.get("diag_summary") or "").lower()
+        by_id = {r["id"]: r for r in rep["results"]}
+        assert by_id["paqet_raw"]["status"] == "pass"
+        assert (by_id["paqet_raw"].get("tx_mbps") or 0) > 0
+        assert (by_id["paqet_raw"].get("rx_mbps") or 0) > 0
+    finally:
+        srv.stop()
+
+
 def test_paqet_config_isolation_yaml_parsers_and_api(isolated_dirs, monkeypatch):
     from fastapi.testclient import TestClient
 
