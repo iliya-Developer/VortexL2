@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Link2, Unlink, Radar, Plus, CheckCircle2, AlertTriangle, XCircle, Loader2 } from "lucide-react";
+import { Link2, Unlink, Radar, Plus, CheckCircle2, AlertTriangle, XCircle, Loader2, Gauge } from "lucide-react";
 import {
   apiFetch,
   HolePunchReport,
@@ -7,7 +7,9 @@ import {
   normalizeRemotePanelUrl,
   remoteApi,
   RemotePanelConn,
+  TunnelTelemetry,
   TunnelTestReport,
+  TunnelTestRow,
 } from "../api";
 import { TunnelPrefill } from "./TunnelModal";
 
@@ -17,7 +19,9 @@ interface Props {
   localPublicIp: string | null;
   defaultPort: number;
   defaultToken: string;
+  tunnels: TunnelTelemetry[];
   onCreatePrefill: (prefill: TunnelPrefill) => void;
+  onBenchmarkReport?: (report: TunnelTestReport) => void;
   onToast: (kind: "positive" | "warning" | "negative", text: string) => void;
 }
 
@@ -39,11 +43,27 @@ function getBestHpRows(hp: HolePunchReport | null): HolePunchRow[] {
   return hp.results.filter((r) => r.status === "pass" && r.reachable);
 }
 
+function formatRecSummary(report: TunnelTestReport | null, fallbackMsg: string): string {
+  if (!report) return fallbackMsg;
+  const passing = summarizePassing(report);
+  if (passing.length === 0) return report.diag_summary || fallbackMsg;
+  const rec = report.recommended;
+  const spd =
+    rec.rx_mbps != null || rec.tx_mbps != null
+      ? ` · ↓ ${rec.rx_mbps ?? "-"} / ↑ ${rec.tx_mbps ?? "-"} Mbps`
+      : rec.throughput_mbps != null
+      ? ` · ~${rec.throughput_mbps} Mbps`
+      : "";
+  return `${passing.length} passing · best: ${rec.label} (${rec.avg_ms ?? "-"} ms, ${rec.jitter_ms ?? "-"} ms jit, ${rec.loss_pct ?? 0}% loss${spd})`;
+}
+
 export const BridgeTesterCard: React.FC<Props> = ({
   localPublicIp,
   defaultPort,
   defaultToken,
+  tunnels,
   onCreatePrefill,
+  onBenchmarkReport,
   onToast,
 }) => {
   const [remoteUrl, setRemoteUrl] = useState("");
@@ -58,6 +78,12 @@ export const BridgeTesterCard: React.FC<Props> = ({
   const [packetCount, setPacketCount] = useState(5);
   const [speedTest, setSpeedTest] = useState(true);
 
+  const benchmarkableTunnels = tunnels.filter(
+    (tun) => tun.running && (tun.type !== "paqet" || (tun.role || "client") !== "server")
+  );
+  const [selectedTunnelKey, setSelectedTunnelKey] = useState("");
+  const [benchResult, setBenchResult] = useState<TunnelTestReport | null>(null);
+
   const [running, setRunning] = useState(false);
   const [stepMsg, setStepMsg] = useState("");
   const [bridgeResult, setBridgeResult] = useState<BridgeResult | null>(null);
@@ -65,6 +91,13 @@ export const BridgeTesterCard: React.FC<Props> = ({
   useEffect(() => {
     if (localPublicIp && !localIpOverride) setLocalIpOverride(localPublicIp);
   }, [localPublicIp, localIpOverride]);
+
+  useEffect(() => {
+    if (benchmarkableTunnels.length > 0 && !benchmarkableTunnels.some((t) => `${t.type}:${t.name}` === selectedTunnelKey)) {
+      const first = benchmarkableTunnels[0];
+      setSelectedTunnelKey(`${first.type}:${first.name}`);
+    }
+  }, [tunnels, selectedTunnelKey]);
 
   useEffect(() => {
     try {
@@ -130,6 +163,7 @@ export const BridgeTesterCard: React.FC<Props> = ({
   const handleDisconnect = () => {
     setConn(null);
     setBridgeResult(null);
+    setBenchResult(null);
     localStorage.removeItem(STORAGE_KEY);
     onToast("positive", "Disconnected remote panel bridge");
   };
@@ -240,10 +274,65 @@ export const BridgeTesterCard: React.FC<Props> = ({
     }
   };
 
+  const runActiveTunnelBridgeBenchmark = async () => {
+    if (!conn || !selectedTunnelKey) return;
+    const [tunnelType, ...rest] = selectedTunnelKey.split(":");
+    const tunnelName = rest.join(":");
+    if (!tunnelType || !tunnelName) return;
+
+    const port = Math.max(1, Math.min(65535, Number(probePort) || defaultPort));
+    const count = Math.max(2, Math.min(1000, Number(packetCount) || 5));
+    const sharedToken = (defaultToken || "vortex-probe").trim() || "vortex-probe";
+
+    setRunning(true);
+    setBenchResult(null);
+    try {
+      setStepMsg(`1/2 · Starting remote probe listener on :${port} for real tunnel benchmark...`);
+      await remoteApi.setListener(conn.baseUrl, conn.token, "start", port, sharedToken);
+
+      setStepMsg(`2/2 · Benchmarking actual traffic through ${tunnelName} (${tunnelType.toUpperCase()})...`);
+      const rep = await apiFetch<TunnelTestReport>("/api/tester/tunnel-benchmark", {
+        method: "POST",
+        body: JSON.stringify({
+          tunnel_type: tunnelType,
+          tunnel_name: tunnelName,
+          port,
+          token: sharedToken,
+          count,
+          speed_test: speedTest,
+        }),
+      });
+      setBenchResult(rep);
+      onBenchmarkReport?.(rep);
+      onToast(
+        rep.mode === "two_way" ? "positive" : "warning",
+        rep.mode === "two_way" ? `Real tunnel benchmark passed (${tunnelName})` : `Tunnel benchmark incomplete (${tunnelName})`
+      );
+    } catch (err: any) {
+      onToast("negative", err.message || "Active tunnel benchmark failed");
+    } finally {
+      await remoteApi.setListener(conn.baseUrl, conn.token, "stop", port, sharedToken).catch(() => {});
+      setRunning(false);
+      setStepMsg("");
+    }
+  };
+
   const directPass = summarizePassing(bridgeResult?.direct || null);
   const reversePass = summarizePassing(bridgeResult?.reverse || null);
   const localHpPass = getBestHpRows(bridgeResult?.localHp || null);
   const remoteHpPass = getBestHpRows(bridgeResult?.remoteHp || null);
+
+  const combinedRows: Array<{ direction: string; targetIp: string; row: TunnelTestRow }> = [];
+  if (bridgeResult?.direct?.mode === "two_way") {
+    for (const row of bridgeResult.direct.results) {
+      combinedRows.push({ direction: "Direct (L→R)", targetIp: bridgeResult.direct.target_ip, row });
+    }
+  }
+  if (bridgeResult?.reverse?.mode === "two_way") {
+    for (const row of bridgeResult.reverse.results) {
+      combinedRows.push({ direction: "Reverse (R→L)", targetIp: bridgeResult.reverse.target_ip, row });
+    }
+  }
 
   const computeRecommendation = (): { label: string; reason: string; badge: string; prefill: TunnelPrefill | null } | null => {
     if (!bridgeResult) return null;
@@ -258,10 +347,14 @@ export const BridgeTesterCard: React.FC<Props> = ({
     }
     if (reversePass.length > 0 && bridgeResult.reverse?.recommended) {
       const rec = bridgeResult.reverse.recommended;
+      const spdHint =
+        rec.rx_mbps != null || rec.tx_mbps != null
+          ? ` · ↓ ${rec.rx_mbps ?? "-"} / ↑ ${rec.tx_mbps ?? "-"} Mbps`
+          : "";
       return {
         badge: "REVERSE / LISTENER-ONLY",
         label: `EasyTier Listener-Only (${rec.protocol.toUpperCase()})`,
-        reason: `Local → Remote is blocked, but Remote → Local succeeded via ${rec.label} (${rec.avg_ms ?? "-"} ms, ${rec.loss_pct ?? "-"}% loss). Leave Peer IP blank on Iran (Listener-Only) and connect inbound from Kharej.`,
+        reason: `Local → Remote is blocked, but Remote → Local succeeded via ${rec.label} (${rec.avg_ms ?? "-"} ms, ${rec.jitter_ms ?? "-"} ms jitter, ${rec.loss_pct ?? "-"}% loss${spdHint}). Leave Peer IP blank on Iran (Listener-Only) and connect inbound from Kharej.`,
         prefill: {
           mode: "easytier",
           remote_ip: "",
@@ -275,7 +368,7 @@ export const BridgeTesterCard: React.FC<Props> = ({
       return {
         badge: "HOLE-PUNCH PASS",
         label: bestHp.label,
-        reason: `Both one-way probes timed out, yet simultaneous hole-punch succeeded via ${bestHp.label} (${bestHp.avg_ms ?? "-"} ms)! Use ${bestHp.engine === "paqet" ? "Paqet" : "EasyTier P2P"} on port :${probePort}.`,
+        reason: `Both one-way probes timed out, yet simultaneous hole-punch succeeded via ${bestHp.label} (${bestHp.avg_ms ?? "-"} ms, ${bestHp.jitter_ms ?? "-"} ms jitter, ${bestHp.loss_pct ?? 0}% loss)! Use ${bestHp.engine === "paqet" ? "Paqet" : "EasyTier P2P"} on port :${probePort}.`,
         prefill:
           bestHp.engine === "paqet"
             ? { mode: "paqet", remote_ip: remoteIpOverride.trim() }
@@ -296,13 +389,13 @@ export const BridgeTesterCard: React.FC<Props> = ({
     <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <Link2 size={17} />
-          <div>
-            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Browser-Bridge Auto Tester (Direct + Reverse + Hole-Punch)</h2>
-            <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--ink-muted)" }}>
-              Coordinates both VortexL2 panels from your browser to test Direct, Reverse-Connect, and Simultaneous P2P Hole-Punching — even when Iran → Kharej is filtered.
-            </p>
-          </div>
+        <Link2 size={17} />
+        <div>
+          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Browser-Bridge Auto Tester &amp; Real Tunnel Benchmark</h2>
+          <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--ink-muted)" }}>
+            Coordinates both VortexL2 panels to test Direct, Reverse, Hole-Punch, and live end-to-end bandwidth/jitter directly inside your active Paqet, EasyTier, or L2TPv3 tunnels.
+          </p>
+        </div>
         </div>
         {conn && (
           <span className="pill pill-positive mono">
@@ -387,7 +480,7 @@ export const BridgeTesterCard: React.FC<Props> = ({
                 onChange={(e) => setSpeedTest(e.target.checked)}
                 style={{ accentColor: "var(--accent)", width: 15, height: 15 }}
               />
-              <span>Include Speed Test on Direct &amp; Reverse</span>
+              <span>Include Speed Test (Upload &amp; Download Mbps)</span>
             </label>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button type="button" className="btn btn-sm" onClick={handleDisconnect} disabled={running}>
@@ -396,14 +489,113 @@ export const BridgeTesterCard: React.FC<Props> = ({
               </button>
               <button type="button" className="btn btn-primary" onClick={runBridgeTest} disabled={running}>
                 {running ? <Loader2 size={14} className="spin" /> : <Radar size={14} />}
-                <span>{running ? "Running Bridge Test..." : "Run Full Bridge Test"}</span>
+                <span>{running ? "Running..." : "Run Full Bridge Test"}</span>
               </button>
             </div>
           </div>
 
+          {benchmarkableTunnels.length > 0 && (
+            <div
+              className="accordion-card"
+              style={{
+                padding: 12,
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Gauge size={16} color="var(--accent-bright)" />
+                <div>
+                  <strong style={{ fontSize: 13 }}>Benchmark Inside Running Tunnel</strong>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    Sends real Ping, Jitter &amp; Speed packets directly through your active tunnel (Paqet SOCKS5 / EasyTier / L2TPv3)
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <select
+                  className="select mono"
+                  style={{ minWidth: 210 }}
+                  value={selectedTunnelKey}
+                  onChange={(e) => setSelectedTunnelKey(e.target.value)}
+                  disabled={running}
+                >
+                  {benchmarkableTunnels.map((tun) => (
+                    <option key={`${tun.type}:${tun.name}`} value={`${tun.type}:${tun.name}`}>
+                      {tun.name} ({tun.type.toUpperCase()})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={runActiveTunnelBridgeBenchmark}
+                  disabled={running || !selectedTunnelKey}
+                >
+                  {running ? <Loader2 size={14} className="spin" /> : <Gauge size={14} />}
+                  <span>Benchmark Real Tunnel</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {stepMsg && (
             <div className="pill pill-accent" style={{ height: "auto", padding: "8px 12px", borderRadius: 10, whiteSpace: "normal" }}>
               {stepMsg}
+            </div>
+          )}
+
+          {benchResult && (
+            <div className="accordion-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong style={{ fontSize: 13.5 }}>{benchResult.recommended.label}</strong>
+                <span className={`pill ${benchResult.mode === "two_way" ? "pill-positive" : "pill-warning"}`}>
+                  {benchResult.mode === "two_way" ? "REAL TUNNEL VERIFIED" : "INCOMPLETE"}
+                </span>
+              </div>
+              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>{benchResult.recommended.reason}</div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Tunnel</th>
+                      <th>Status</th>
+                      <th className="num-col">Loss</th>
+                      <th className="num-col">Avg Ping</th>
+                      <th className="num-col">Jitter</th>
+                      <th className="num-col">Speed (↓ / ↑)</th>
+                      <th>Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {benchResult.results.map((r) => (
+                      <tr key={r.id}>
+                        <td style={{ fontWeight: 600 }}>{r.label}</td>
+                        <td>
+                          <span className={`pill ${r.status === "pass" ? "pill-positive" : "pill-negative"}`}>
+                            <span className="dot" />
+                            {r.status.toUpperCase()}
+                          </span>
+                        </td>
+                        <td className="num-col num">{r.loss_pct !== null ? `${r.loss_pct}%` : "-"}</td>
+                        <td className="num-col num">{r.avg_ms !== null ? `${r.avg_ms} ms` : "-"}</td>
+                        <td className="num-col num">{r.jitter_ms !== null ? `${r.jitter_ms} ms` : "-"}</td>
+                        <td className="num-col num" style={{ color: "var(--accent-bright)" }}>
+                          {r.rx_mbps != null || r.tx_mbps != null
+                            ? `↓ ${r.rx_mbps ?? "-"} / ↑ ${r.tx_mbps ?? "-"} Mbps`
+                            : r.throughput_mbps != null
+                            ? `~${r.throughput_mbps} Mbps`
+                            : "-"}
+                        </td>
+                        <td style={{ fontSize: 12, color: "var(--ink-muted)" }}>{r.note}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
@@ -416,9 +608,7 @@ export const BridgeTesterCard: React.FC<Props> = ({
                     {directPass.length > 0 ? <CheckCircle2 size={15} color="#34d399" /> : <XCircle size={15} color="#fb7185" />}
                   </div>
                   <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                    {directPass.length > 0
-                      ? `${directPass.length} passing · best: ${bridgeResult.direct?.recommended.label}`
-                      : bridgeResult.direct?.diag_summary || "Blocked / timed out"}
+                    {formatRecSummary(bridgeResult.direct, "Blocked / timed out")}
                   </div>
                 </div>
 
@@ -428,9 +618,7 @@ export const BridgeTesterCard: React.FC<Props> = ({
                     {reversePass.length > 0 ? <CheckCircle2 size={15} color="#34d399" /> : <XCircle size={15} color="#fb7185" />}
                   </div>
                   <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                    {reversePass.length > 0
-                      ? `${reversePass.length} passing · best: ${bridgeResult.reverse?.recommended.label}`
-                      : bridgeResult.reverse?.diag_summary || "Blocked / timed out"}
+                    {formatRecSummary(bridgeResult.reverse, "Blocked / timed out")}
                   </div>
                 </div>
 
@@ -448,13 +636,86 @@ export const BridgeTesterCard: React.FC<Props> = ({
                       <div key={r.id} style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
                         <span>{r.protocol.toUpperCase()}</span>
                         <span className="mono" style={{ color: r.status === "pass" ? "#34d399" : "var(--ink-muted)" }}>
-                          {r.status === "pass" ? `PASS (${r.avg_ms ?? "-"}ms)` : r.status.toUpperCase()}
+                          {r.status === "pass"
+                            ? `PASS (${r.avg_ms ?? "-"}ms · ${r.jitter_ms ?? "-"}ms jit · ${r.loss_pct ?? 0}% loss)`
+                            : r.status.toUpperCase()}
                         </span>
                       </div>
                     ))}
                   </div>
                 </div>
               </div>
+
+              {combinedRows.length > 0 && (
+                <div className="accordion-card" style={{ padding: 10 }}>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Direction</th>
+                          <th>Transport</th>
+                          <th>Status</th>
+                          <th className="num-col">Loss</th>
+                          <th className="num-col">Avg Ping</th>
+                          <th className="num-col">Jitter</th>
+                          <th className="num-col">Speed (↓ / ↑)</th>
+                          <th className="num-col">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {combinedRows.map(({ direction, targetIp, row }) => {
+                          const speedText =
+                            row.rx_mbps != null || row.tx_mbps != null
+                              ? `↓ ${row.rx_mbps ?? "-"} / ↑ ${row.tx_mbps ?? "-"} Mbps`
+                              : row.throughput_mbps != null
+                              ? `~${row.throughput_mbps} Mbps`
+                              : "-";
+                          const pillCls =
+                            row.status === "pass"
+                              ? "pill-positive"
+                              : row.status === "blocked"
+                              ? "pill-negative"
+                              : "pill-warning";
+                          return (
+                            <tr key={`${direction}:${row.id}`}>
+                              <td className="mono" style={{ fontSize: 12 }}>{direction}</td>
+                              <td style={{ fontWeight: 600 }}>{row.label}</td>
+                              <td>
+                                <span className={`pill ${pillCls}`}>
+                                  <span className="dot" />
+                                  {row.status.toUpperCase()}
+                                </span>
+                              </td>
+                              <td className="num-col num">{row.loss_pct !== null ? `${row.loss_pct}%` : "-"}</td>
+                              <td className="num-col num">{row.avg_ms !== null ? `${row.avg_ms} ms` : "-"}</td>
+                              <td className="num-col num">{row.jitter_ms !== null ? `${row.jitter_ms} ms` : "-"}</td>
+                              <td className="num-col num" style={{ color: speedText !== "-" ? "var(--accent-bright)" : "var(--ink-muted)" }}>
+                                {speedText}
+                              </td>
+                              <td className="num-col">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() =>
+                                    onCreatePrefill({
+                                      mode: row.engine,
+                                      remote_ip: direction.startsWith("Reverse") ? "" : targetIp,
+                                      encap_type: row.engine === "l2tpv3" && row.protocol === "udp" ? "udp" : "ip",
+                                      et_protocol: row.engine === "easytier" ? row.protocol : "wss",
+                                    })
+                                  }
+                                >
+                                  Use
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               {bridgeResult.errors.length > 0 && (
                 <div className="pill pill-warning" style={{ height: "auto", padding: "8px 12px", borderRadius: 10, whiteSpace: "normal" }}>

@@ -1259,13 +1259,113 @@ def _probe_raw_paqet_hello(
     return False, caps, None
 
 
-def _probe_tcp_echo(target_ip: str, port: int, token: str, count: int, timeout_sec: float) -> Dict[str, Any]:
+def _recv_exact_sock(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("Unexpected EOF during SOCKS5 handshake")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _socks5_connect(
+    proxy_host: str,
+    proxy_port: int,
+    dst_host: str,
+    dst_port: int,
+    username: str = "",
+    password: str = "",
+    timeout_sec: float = 5.0,
+) -> socket.socket:
+    """Open a TCP connection through an RFC 1928/1929 SOCKS5 proxy."""
+    sock = socket.create_connection((proxy_host, int(proxy_port)), timeout=timeout_sec)
+    try:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        sock.settimeout(timeout_sec)
+        methods = b"\x00\x02" if username else b"\x00"
+        sock.sendall(bytes([0x05, len(methods)]) + methods)
+        ver, chosen = _recv_exact_sock(sock, 2)
+        if ver != 0x05:
+            raise RuntimeError(f"Invalid SOCKS version from proxy: {ver}")
+        if chosen == 0x02:
+            if not username:
+                raise PermissionError("SOCKS5 proxy requires username/password authentication")
+            u_b = username.encode("utf-8")[:255]
+            p_b = (password or "").encode("utf-8")[:255]
+            sock.sendall(bytes([0x01, len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+            aver, astatus = _recv_exact_sock(sock, 2)
+            if aver != 0x01 or astatus != 0x00:
+                raise PermissionError("SOCKS5 username/password authentication rejected")
+        elif chosen != 0x00:
+            raise PermissionError(f"SOCKS5 proxy rejected auth methods (chosen={chosen})")
+
+        try:
+            ip_obj = ipaddress.ip_address(dst_host.strip("[]"))
+            if ip_obj.version == 4:
+                addr_part = b"\x01" + socket.inet_aton(ip_obj.compressed)
+            else:
+                addr_part = b"\x04" + socket.inet_pton(socket.AF_INET6, ip_obj.compressed)
+        except ValueError:
+            h_b = dst_host.encode("utf-8")[:255]
+            addr_part = bytes([0x03, len(h_b)]) + h_b
+
+        sock.sendall(b"\x05\x01\x00" + addr_part + struct.pack("!H", int(dst_port)))
+        rver, rep, _rsv, atyp = _recv_exact_sock(sock, 4)
+        if rver != 0x05:
+            raise RuntimeError(f"Invalid SOCKS5 reply version: {rver}")
+        if atyp == 0x01:
+            _recv_exact_sock(sock, 6)
+        elif atyp == 0x04:
+            _recv_exact_sock(sock, 18)
+        elif atyp == 0x03:
+            dlen = _recv_exact_sock(sock, 1)[0]
+            _recv_exact_sock(sock, dlen + 2)
+        if rep != 0x00:
+            reasons = {
+                1: "general SOCKS server failure",
+                2: "connection not allowed by ruleset",
+                3: "network unreachable",
+                4: "host unreachable",
+                5: "connection refused (remote probe listener not running?)",
+                6: "TTL expired",
+            }
+            raise OSError(f"SOCKS5 CONNECT failed ({reasons.get(rep, f'code {rep}')})")
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _open_tcp_conn(
+    target_ip: str,
+    port: int,
+    timeout_sec: float,
+    socks5_proxy: Optional[Tuple[str, int, str, str]] = None,
+) -> socket.socket:
+    if socks5_proxy is not None:
+        ph, pp, pu, pw = socks5_proxy
+        return _socks5_connect(ph, pp, target_ip, port, pu, pw, timeout_sec=max(timeout_sec, 4.0))
+    return socket.create_connection((target_ip, port), timeout=timeout_sec)
+
+
+def _probe_tcp_echo(
+    target_ip: str,
+    port: int,
+    token: str,
+    count: int,
+    timeout_sec: float,
+    socks5_proxy: Optional[Tuple[str, int, str, str]] = None,
+) -> Dict[str, Any]:
     rtts: List[float] = []
     throughput_mbps: Optional[float] = None
     note = ""
     pre_count = count if count <= 20 else min(3, count)
     try:
-        with socket.create_connection((target_ip, port), timeout=timeout_sec) as sock:
+        with _open_tcp_conn(target_ip, port, timeout_sec, socks5_proxy=socks5_proxy) as sock:
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
@@ -1298,7 +1398,7 @@ def _probe_tcp_echo(target_ip: str, port: int, token: str, count: int, timeout_s
         def _worker(seqs: List[int]) -> None:
             local_rtts: List[float] = []
             try:
-                with socket.create_connection((target_ip, port), timeout=timeout_sec) as wsock:
+                with _open_tcp_conn(target_ip, port, timeout_sec, socks5_proxy=socks5_proxy) as wsock:
                     try:
                         wsock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     except OSError:
@@ -1673,6 +1773,7 @@ def _speed_test_tcp(
     duration_sec: float = 0.8,
     timeout_sec: float = 2.5,
     streams: int = 4,
+    socks5_proxy: Optional[Tuple[str, int, str, str]] = None,
 ) -> Tuple[Optional[float], Optional[float]]:
     dur = max(0.2, min(3.0, duration_sec))
     max_bytes = 16 * 1024 * 1024
@@ -1681,7 +1782,7 @@ def _speed_test_tcp(
 
     def _up_worker() -> Tuple[int, float, float, float]:
         try:
-            with socket.create_connection((target_ip, port), timeout=timeout_sec) as sock:
+            with _open_tcp_conn(target_ip, port, timeout_sec, socks5_proxy=socks5_proxy) as sock:
                 try:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
@@ -1723,7 +1824,7 @@ def _speed_test_tcp(
         t_first = 0.0
         t_end = 0.0
         try:
-            with socket.create_connection((target_ip, port), timeout=timeout_sec) as sock:
+            with _open_tcp_conn(target_ip, port, timeout_sec, socks5_proxy=socks5_proxy) as sock:
                 try:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
@@ -3302,4 +3403,264 @@ def run_hole_punch_probe(
         "duration_sec": dur,
         "passed_count": len(passed),
         "results": results,
+    }
+
+
+def _parse_proxy_host_port(listen_addr: str, default_port: int = 1080) -> Tuple[str, int]:
+    s = (listen_addr or "").strip()
+    if not s:
+        return "127.0.0.1", default_port
+    if ":" in s:
+        host, port_s = s.rsplit(":", 1)
+        host = host.strip("[] ")
+        if host in ("", "0.0.0.0", "::", "*"):
+            host = "127.0.0.1"
+        if port_s.isdigit():
+            return host, int(port_s)
+    return "127.0.0.1", default_port
+
+
+def run_tunnel_benchmark(
+    tunnel_type: str,
+    tunnel_name: str,
+    probe_port: int = DEFAULT_PROBE_PORT,
+    token: str = DEFAULT_PROBE_TOKEN,
+    count: int = 10,
+    timeout_sec: float = 4.0,
+    speed_test: bool = True,
+    speed_duration_sec: float = 1.0,
+    target_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Benchmark an actual configured/running tunnel end-to-end (real tunnel traffic).
+
+    - paqet (client): tunnels VXTCP1 Ping + SPEED_UP + SPEED_DOWN strictly inside
+      the running Paqet client SOCKS5 proxy to 127.0.0.1:<probe_port> on the server.
+    - easytier / l2tpv3: benchmarks ICMP, TCP, and UDP strictly over the virtual
+      tunnel interface/IP (plus live P2P/RELAY path inspection for EasyTier).
+    """
+    ttype = (tunnel_type or "").strip().lower()
+    if ttype not in ("paqet", "easytier", "l2tpv3"):
+        raise ValueError(f"Unsupported tunnel_type: {tunnel_type}")
+    name = (tunnel_name or "").strip()
+    if not name:
+        raise ValueError("tunnel_name is required")
+
+    count = max(MIN_PROBE_COUNT, min(MAX_PROBE_COUNT, int(count)))
+    probe_port = max(1, min(65535, int(probe_port)))
+    token = (token or DEFAULT_PROBE_TOKEN).strip() or DEFAULT_PROBE_TOKEN
+    spd_dur = max(0.2, min(3.0, float(speed_duration_sec)))
+    readiness = check_local_readiness()
+    results: List[Dict[str, Any]] = []
+    diag_summary: Optional[str] = None
+    icmp_zero: Dict[str, Any] = {
+        "reachable": False,
+        "sent": 0,
+        "received": 0,
+        "loss_pct": 0.0,
+        "avg_ms": None,
+        "min_ms": None,
+        "max_ms": None,
+        "jitter_ms": None,
+    }
+
+    if ttype == "paqet":
+        from .paqet_manager import PaqetConfigManager
+        cfg = PaqetConfigManager().get_tunnel(name)
+        if cfg is None:
+            raise ValueError(f"Paqet tunnel '{name}' not found")
+        if cfg.role != "client":
+            raise ValueError(f"Paqet tunnel '{name}' is server role; run tunnel benchmark from the client (Iran) side")
+        if not cfg.socks5_enabled or not cfg.socks5_listen:
+            raise ValueError(f"Paqet tunnel '{name}' has SOCKS5 disabled")
+
+        proxy_host, proxy_port = _parse_proxy_host_port(cfg.socks5_listen, 1080)
+        socks_proxy = (proxy_host, proxy_port, cfg.socks5_username, cfg.socks5_password)
+        # Dial 127.0.0.1:<probe_port> on the remote server THROUGH Paqet so public firewall doesn't matter
+        dst_host = (target_override or "").strip() or "127.0.0.1"
+        t_tcp = _probe_tcp_echo(dst_host, probe_port, token, count, timeout_sec, socks5_proxy=socks_proxy)
+        tx_mbps = rx_mbps = None
+        tp_mbps = t_tcp.get("throughput_mbps")
+        if t_tcp.get("reachable") and speed_test:
+            tx_mbps, rx_mbps = _speed_test_tcp(
+                dst_host,
+                probe_port,
+                token,
+                duration_sec=spd_dur,
+                timeout_sec=timeout_sec,
+                streams=4,
+                socks5_proxy=socks_proxy,
+            )
+            tp_mbps = _combine_speed(tx_mbps, rx_mbps) or tp_mbps
+
+        ok = bool(t_tcp.get("reachable"))
+        note = t_tcp.get("note") or (
+            f"End-to-end inside Paqet ({cfg.kcp_mode}, conn={cfg.conn}, mtu={cfg.mtu})"
+            if ok
+            else "SOCKS5 tunnel benchmark failed"
+        )
+        if not ok:
+            diag_summary = (
+                f"Paqet benchmark ({proxy_host}:{proxy_port} -> {dst_host}:{probe_port}) failed: {note}. "
+                "Make sure Probe Listener is running on the remote server (or run via Browser-Bridge)."
+            )
+        results.append({
+            "id": f"tunnel_paqet_{name}",
+            "engine": "paqet",
+            "protocol": "socks5",
+            "label": f"Active Tunnel: {name} (Paqet SOCKS5)",
+            "status": "pass" if ok else "blocked",
+            "note": note,
+            "tx_mbps": tx_mbps,
+            "rx_mbps": rx_mbps,
+            "throughput_mbps": tp_mbps,
+            **{k: t_tcp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+        })
+        best = results[0]
+        return {
+            "target": f"{name} ({cfg.server_addr or proxy_host})",
+            "target_ip": dst_host,
+            "probe_port": probe_port,
+            "mode": "two_way" if ok else "one_way",
+            "diag_summary": diag_summary,
+            "readiness": readiness,
+            "icmp": icmp_zero,
+            "tcp_ports": [],
+            "results": results,
+            "recommended": {
+                "engine": "paqet",
+                "protocol": "socks5",
+                "label": best["label"],
+                "avg_ms": best["avg_ms"],
+                "jitter_ms": best["jitter_ms"],
+                "loss_pct": best["loss_pct"],
+                "tx_mbps": best["tx_mbps"],
+                "rx_mbps": best["rx_mbps"],
+                "throughput_mbps": best["throughput_mbps"],
+                "reason": (
+                    f"Real Paqet KCP benchmark ({best['avg_ms']} ms avg, {best['jitter_ms']} ms jitter, "
+                    f"{best['loss_pct']}% loss"
+                    + f" · ↓ {rx_mbps if rx_mbps is not None else '-'} / ↑ {tx_mbps if tx_mbps is not None else '-'} Mbps)"
+                    if ok
+                    else (diag_summary or note)
+                ),
+                "prefill": None,
+            },
+        }
+
+    # EasyTier or L2TPv3 virtual IP benchmark
+    peer_info_hint = ""
+    if ttype == "easytier":
+        from .easytier_manager import EasyTierConfigManager, EasyTierManager
+        ecfg = EasyTierConfigManager().get_tunnel(name)
+        if ecfg is None:
+            raise ValueError(f"EasyTier tunnel '{name}' not found")
+        v_ip = (target_override or "").strip() or ecfg.remote_forward_ip
+        try:
+            peers = EasyTierManager(ecfg).get_peer_info()
+            remote_peers = [pr for pr in peers if str(pr.get("cost", "")).lower() != "local"]
+            if remote_peers:
+                p0 = remote_peers[0]
+                peer_info_hint = f" · path={p0.get('cost', '-')}" + (f" ({p0['tunnel']})" if p0.get("tunnel") else "")
+        except Exception:
+            pass
+        engine_label = f"Active Tunnel: {name} (EasyTier)"
+        proto_str = str(ecfg.protocol)
+    else:
+        from .config import ConfigManager
+        lcfg = ConfigManager().get_tunnel(name)
+        if lcfg is None:
+            raise ValueError(f"L2TPv3 tunnel '{name}' not found")
+        v_ip = (target_override or "").strip() or lcfg.remote_forward_ip
+        engine_label = f"Active Tunnel: {name} (L2TPv3 {lcfg.encap_type.upper()})"
+        proto_str = str(lcfg.encap_type)
+
+    target_ip, err = _resolve_target_ip(v_ip)
+    if not target_ip:
+        raise ValueError(err or f"Invalid tunnel target IP: {v_ip}")
+
+    icmp = _probe_icmp(target_ip, count, min(timeout_sec, 2.5))
+    t_tcp = _probe_tcp_echo(target_ip, probe_port, token, count, timeout_sec)
+    tcp_tx = tcp_rx = None
+    tcp_tp = t_tcp.get("throughput_mbps")
+    if t_tcp.get("reachable") and speed_test:
+        tcp_tx, tcp_rx = _speed_test_tcp(target_ip, probe_port, token, spd_dur, timeout_sec)
+        tcp_tp = _combine_speed(tcp_tx, tcp_rx) or tcp_tp
+        time.sleep(0.1)
+
+    t_udp = _probe_udp_echo(target_ip, probe_port, token, "VXUDP1", count, min(timeout_sec, 2.5), pad_bytes=1200)
+    udp_tx = udp_rx = udp_tp = None
+    if t_udp.get("reachable") and speed_test:
+        udp_tx, udp_rx = _speed_test_udp(target_ip, probe_port, token, "VXUDP1", 1200, spd_dur, timeout_sec)
+        udp_tp = _combine_speed(udp_tx, udp_rx)
+
+    results.append({
+        "id": f"tunnel_{ttype}_{name}_tcp",
+        "engine": ttype,
+        "protocol": proto_str,
+        "label": f"{engine_label} · TCP",
+        "status": "pass" if t_tcp.get("reachable") else "blocked",
+        "note": (t_tcp.get("note") or f"Measured inside virtual IP {target_ip}") + peer_info_hint,
+        "tx_mbps": tcp_tx,
+        "rx_mbps": tcp_rx,
+        "throughput_mbps": tcp_tp,
+        **{k: t_tcp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+    })
+    results.append({
+        "id": f"tunnel_{ttype}_{name}_udp",
+        "engine": ttype,
+        "protocol": proto_str,
+        "label": f"{engine_label} · UDP",
+        "status": "pass" if t_udp.get("reachable") else "blocked",
+        "note": (t_udp.get("note") or f"Measured inside virtual IP {target_ip}") + peer_info_hint,
+        "tx_mbps": udp_tx,
+        "rx_mbps": udp_rx,
+        "throughput_mbps": udp_tp,
+        **{k: t_udp[k] for k in ("reachable", "sent", "received", "loss_pct", "avg_ms", "min_ms", "max_ms", "jitter_ms")},
+    })
+
+    passing = [r for r in results if r["status"] == "pass" and r["reachable"]]
+    if not passing and icmp.get("reachable"):
+        diag_summary = (
+            f"Tunnel ICMP to {target_ip} passed ({icmp['avg_ms']} ms{peer_info_hint}), "
+            f"but Probe Listener on :{probe_port} is not active on the remote server."
+        )
+    elif not passing:
+        diag_summary = (
+            f"Tunnel virtual IP {target_ip} unreachable and Probe Listener :{probe_port} failed{peer_info_hint}."
+        )
+
+    best = sorted(passing, key=_score_candidate)[0] if passing else results[0]
+    ok_any = bool(passing or icmp.get("reachable"))
+    return {
+        "target": f"{name} ({target_ip})",
+        "target_ip": target_ip,
+        "probe_port": probe_port,
+        "mode": "two_way" if passing else "one_way",
+        "diag_summary": diag_summary,
+        "readiness": readiness,
+        "icmp": icmp,
+        "tcp_ports": [],
+        "results": results,
+        "recommended": {
+            "engine": ttype,
+            "protocol": proto_str,
+            "label": best["label"] if passing else f"{engine_label} ({'ICMP only' if ok_any else 'Unreachable'})",
+            "avg_ms": best["avg_ms"] if passing else icmp.get("avg_ms"),
+            "jitter_ms": best["jitter_ms"] if passing else icmp.get("jitter_ms"),
+            "loss_pct": best["loss_pct"] if passing else icmp.get("loss_pct"),
+            "tx_mbps": best.get("tx_mbps"),
+            "rx_mbps": best.get("rx_mbps"),
+            "throughput_mbps": best.get("throughput_mbps"),
+            "reason": (
+                f"Real tunnel benchmark over {target_ip}{peer_info_hint}: "
+                f"{best['avg_ms']} ms avg, {best['jitter_ms']} ms jitter, {best['loss_pct']}% loss"
+                + (
+                    f" · ↓ {best.get('rx_mbps') if best.get('rx_mbps') is not None else '-'} / "
+                    f"↑ {best.get('tx_mbps') if best.get('tx_mbps') is not None else '-'} Mbps"
+                )
+                if passing
+                else (diag_summary or best["note"])
+            ),
+            "prefill": None,
+        },
     }

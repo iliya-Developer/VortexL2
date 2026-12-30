@@ -1233,3 +1233,150 @@ def test_speed_test_accuracy_checksum_and_burst_clamping():
         th.join(timeout=1.0)
     # 10KB over clamped >=630ms window must be < 0.5 Mbps (never spiked to ~16 Mbps!)
     assert tx is not None and rx is not None and rx < 0.5, f"fake spike rx={rx}"
+
+
+def test_tunnel_benchmark_real_socks5_and_virtual_ip(isolated_dirs, tmp_path, monkeypatch):
+    import socket
+    import struct
+    import threading
+    from fastapi.testclient import TestClient
+    import vortexl2.paqet_manager as pq_mod
+    import vortexl2.tunnel_tester as tester_mod
+    import vortexl2.easytier_manager as et_mod
+
+    conf_dir, _ = isolated_dirs
+    monkeypatch.setattr(web_mod, "CONFIG_DIR", conf_dir)
+    monkeypatch.setattr(web_mod, "WEB_CONFIG_FILE", conf_dir / "web_config.yaml")
+    web_mod.ensure_web_config(initial_password="bm-pass")
+
+    # 1. Start real ProbeServer
+    srv = tester_mod.ProbeServer(host="127.0.0.1", port=0, token="bm-tok", cert_dir=tmp_path)
+    ok, msg = srv.start()
+    assert ok, msg
+
+    # 2. Spin up a minimal RFC 1928/1929 SOCKS5 proxy forwarding traffic inside itself to target
+    proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    proxy_sock.bind(("127.0.0.1", 0))
+    proxy_port = proxy_sock.getsockname()[1]
+    proxy_sock.listen(16)
+    proxy_sock.settimeout(0.2)
+    stop_ev = threading.Event()
+
+    def _pipe(a: socket.socket, b: socket.socket):
+        try:
+            while True:
+                buf = a.recv(65536)
+                if not buf:
+                    break
+                b.sendall(buf)
+        except OSError:
+            pass
+        finally:
+            try:
+                b.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _handle_socks(c: socket.socket):
+        upstream = None
+        try:
+            c.settimeout(3.0)
+            hdr = tester_mod._recv_exact_sock(c, 2)
+            _methods = tester_mod._recv_exact_sock(c, hdr[1])
+            c.sendall(b"\x05\x02")  # require user/pass auth
+            av = tester_mod._recv_exact_sock(c, 2)
+            u = tester_mod._recv_exact_sock(c, av[1]).decode()
+            pl = tester_mod._recv_exact_sock(c, 1)[0]
+            pw = tester_mod._recv_exact_sock(c, pl).decode()
+            if u != "u1" or pw != "p1":
+                c.sendall(b"\x01\x01")
+                return
+            c.sendall(b"\x01\x00")
+            req = tester_mod._recv_exact_sock(c, 4)
+            assert req[1] == 1  # CONNECT
+            if req[3] == 1:
+                dst_ip = socket.inet_ntoa(tester_mod._recv_exact_sock(c, 4))
+            else:
+                raise RuntimeError("unexpected atyp")
+            dst_port = struct.unpack("!H", tester_mod._recv_exact_sock(c, 2))[0]
+            upstream = socket.create_connection((dst_ip, dst_port), timeout=2.0)
+            c.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            t1 = threading.Thread(target=_pipe, args=(c, upstream), daemon=True)
+            t2 = threading.Thread(target=_pipe, args=(upstream, c), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        except Exception:
+            pass
+        finally:
+            if upstream:
+                upstream.close()
+            c.close()
+
+    def _socks_srv():
+        while not stop_ev.is_set():
+            try:
+                cli, _ = proxy_sock.accept()
+                threading.Thread(target=_handle_socks, args=(cli,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    socks_th = threading.Thread(target=_socks_srv, daemon=True)
+    socks_th.start()
+
+    try:
+        pq = pq_mod.PaqetConfig("bm-pq")
+        pq._config.update({
+            "role": "client",
+            "socks5_enabled": True,
+            "socks5_listen": f"127.0.0.1:{proxy_port}",
+            "socks5_username": "u1",
+            "socks5_password": "p1",
+            "server_addr": f"127.0.0.1:{srv.bound_port}",
+        })
+        pq.save()
+
+        client = TestClient(web_mod.app)
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "bm-pass"}).status_code == 200
+        r_pq = client.post("/api/tester/tunnel-benchmark", json={
+            "tunnel_type": "paqet",
+            "tunnel_name": "bm-pq",
+            "port": srv.bound_port,
+            "token": "bm-tok",
+            "count": 3,
+            "speed_test": True,
+        })
+        assert r_pq.status_code == 200, r_pq.text
+        body = r_pq.json()
+        assert body["mode"] == "two_way"
+        row = body["results"][0]
+        assert row["status"] == "pass"
+        assert row["avg_ms"] is not None and row["jitter_ms"] is not None
+        assert (row.get("tx_mbps") or 0) > 0 and (row.get("rx_mbps") or 0) > 0
+
+        # Also test EasyTier benchmark over virtual peer IP
+        ecfg = et_mod.EasyTierConfig("bm-et")
+        ecfg._config["remote_forward_ip"] = "127.0.0.1"
+        ecfg.save()
+        with patch.object(et_mod.EasyTierManager, "get_peer_info", return_value=[{"cost": "p2p", "tunnel": "tcp://x"}]):
+            r_et = client.post("/api/tester/tunnel-benchmark", json={
+                "tunnel_type": "easytier",
+                "tunnel_name": "bm-et",
+                "port": srv.bound_port,
+                "token": "bm-tok",
+                "count": 3,
+                "speed_test": True,
+            })
+        assert r_et.status_code == 200, r_et.text
+        ebody = r_et.json()
+        assert ebody["mode"] == "two_way" and len(ebody["results"]) == 2
+        assert "p2p" in ebody["recommended"]["reason"].lower()
+    finally:
+        stop_ev.set()
+        proxy_sock.close()
+        socks_th.join(timeout=1.0)
+        srv.stop()

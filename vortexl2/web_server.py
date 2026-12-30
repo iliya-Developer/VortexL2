@@ -88,6 +88,7 @@ from vortexl2.tunnel_tester import (
     DEFAULT_PROBE_TOKEN,
     get_probe_server_status,
     run_hole_punch_probe,
+    run_tunnel_benchmark,
     run_tunnel_test,
     start_probe_server,
     stop_probe_server,
@@ -540,6 +541,16 @@ class HolePunchRequest(BaseModel):
     port: int = Field(default=DEFAULT_PROBE_PORT, ge=1, le=65535)
     token: str = DEFAULT_PROBE_TOKEN
     duration_sec: float = Field(default=3.0, ge=0.4, le=10.0)
+
+
+class TunnelBenchmarkRequest(BaseModel):
+    tunnel_type: str
+    tunnel_name: str
+    port: int = Field(default=DEFAULT_PROBE_PORT, ge=1, le=65535)
+    token: str = DEFAULT_PROBE_TOKEN
+    count: int = Field(default=10, ge=2, le=1000)
+    speed_test: bool = True
+    target_override: Optional[str] = None
 
 
 class WebPortRequest(BaseModel):
@@ -1731,6 +1742,25 @@ async def api_tester_hole_punch(body: HolePunchRequest, user: str = Depends(requ
             raise HTTPException(status_code=400, detail=str(exc))
 
     return await asyncio.to_thread(_hp)
+
+
+@app.post("/api/tester/tunnel-benchmark")
+async def api_tester_tunnel_benchmark(body: TunnelBenchmarkRequest, user: str = Depends(require_auth)):
+    def _bm():
+        try:
+            return run_tunnel_benchmark(
+                tunnel_type=body.tunnel_type,
+                tunnel_name=body.tunnel_name,
+                probe_port=body.port,
+                token=body.token,
+                count=body.count,
+                speed_test=body.speed_test,
+                target_override=body.target_override,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    return await asyncio.to_thread(_bm)
 
 
 @app.get("/api/logs")

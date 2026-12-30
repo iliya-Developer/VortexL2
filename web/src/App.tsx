@@ -43,6 +43,7 @@ import { RadialGauge } from "./components/RadialGauge";
 import { ThroughputChart, TrafficPoint } from "./components/ThroughputChart";
 import { BridgeTesterCard } from "./components/BridgeTesterCard";
 import { TunnelModal, TunnelPrefill } from "./components/TunnelModal";
+import type { TunnelTelemetry } from "./api";
 
 type NavTab = "overview" | "tunnels" | "forwards" | "dns" | "tester" | "system" | "logs";
 
@@ -490,6 +491,36 @@ export function App() {
         res.mode === "two_way"
           ? `Two-way probe complete: ${res.recommended.label}`
           : "One-way fallback complete (remote probe port unreachable)"
+      );
+    } catch (err: any) {
+      pushToast("negative", err.message);
+    } finally {
+      setTesterRunning(false);
+    }
+  };
+
+  const handleBenchmarkActiveTunnel = async (tun: TunnelTelemetry) => {
+    const pktCount = Number(testerCount);
+    const count = Number.isInteger(pktCount) && pktCount >= 2 && pktCount <= 1000 ? pktCount : 10;
+    setTesterRunning(true);
+    try {
+      const res = await apiFetch<TunnelTestReport>("/api/tester/tunnel-benchmark", {
+        method: "POST",
+        body: JSON.stringify({
+          tunnel_type: tun.type,
+          tunnel_name: tun.name,
+          port: Number(testerPort),
+          token: testerToken,
+          count,
+          speed_test: testerSpeedTest,
+        }),
+      });
+      setTesterReport(res);
+      pushToast(
+        res.mode === "two_way" ? "positive" : "warning",
+        res.mode === "two_way"
+          ? `Real tunnel benchmark complete (${tun.name})`
+          : `Benchmark finished for ${tun.name} (check remote Probe Listener)`
       );
     } catch (err: any) {
       pushToast("negative", err.message);
@@ -1629,7 +1660,9 @@ export function App() {
                 localPublicIp={overview?.local_public_ip || null}
                 defaultPort={testerPort}
                 defaultToken={testerToken}
+                tunnels={overview?.tunnels || []}
                 onCreatePrefill={(prefill: TunnelPrefill) => openCreateWithPrefill(prefill)}
+                onBenchmarkReport={(report: TunnelTestReport) => setTesterReport(report)}
                 onToast={pushToast}
               />
 
@@ -1649,20 +1682,21 @@ export function App() {
                         placeholder="5.6.7.8"
                         required
                       />
-                      {(overview?.tunnels || []).filter((x) => x.running && x.type !== "paqet" && x.remote_ip && x.remote_ip !== "-").length > 0 && (
+                      {(overview?.tunnels || []).filter((x) => x.running && (x.type !== "paqet" || (x.role || "client") !== "server")).length > 0 && (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6, alignItems: "center" }}>
-                          <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>Active tunnel:</span>
+                          <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>Benchmark active tunnel:</span>
                           {(overview?.tunnels || [])
-                            .filter((x) => x.running && x.type !== "paqet" && x.remote_ip && x.remote_ip !== "-")
+                            .filter((x) => x.running && (x.type !== "paqet" || (x.role || "client") !== "server"))
                             .map((tun) => (
                               <button
-                                key={tun.name}
+                                key={`${tun.type}:${tun.name}`}
                                 type="button"
                                 className="btn btn-sm mono"
-                                onClick={() => setTesterTarget(tun.remote_ip)}
-                                title={`Benchmark inside ${tun.name}`}
+                                disabled={testerRunning}
+                                onClick={() => handleBenchmarkActiveTunnel(tun)}
+                                title={`Run Ping, Jitter & Speed benchmark strictly inside ${tun.name}`}
                               >
-                                {tun.name}: {tun.remote_ip}
+                                {tun.name} ({tun.type.toUpperCase()})
                               </button>
                             ))}
                         </div>
