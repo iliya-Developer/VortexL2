@@ -1177,3 +1177,59 @@ def test_systemd_start_limit_directives_in_unit_section(isolated_dirs, tmp_path,
             u_part, s_part = block.split("[Service]", 1)
             assert "StartLimitIntervalSec" in u_part
             assert "StartLimitIntervalSec" not in s_part.split("[Install]", 1)[0]
+
+
+def test_speed_test_accuracy_checksum_and_burst_clamping():
+    import os
+    import socket
+    import threading
+    import vortexl2.tunnel_tester as tester_mod
+
+    # 1. C-speed RFC 1071 checksum matches byte-by-byte reference on odd and even lengths
+    for n in (1, 17, 40, 1359, 1360):
+        raw = os.urandom(n)
+        padded = raw + (b"\x00" if n % 2 else b"")
+        ref = sum(int.from_bytes(padded[i:i + 2], "big") for i in range(0, len(padded), 2))
+        while ref >> 16:
+            ref = (ref & 0xFFFF) + (ref >> 16)
+        assert tester_mod._internet_checksum(raw) == ((~ref) & 0xFFFF)
+
+    # 2. Truncated UDP download burst with DOWN_END span_ms prevents fake spike
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_port = srv_sock.getsockname()[1]
+    srv_sock.settimeout(0.5)
+    stop = threading.Event()
+
+    def _mock_udp_burst():
+        while not stop.is_set():
+            try:
+                data, addr = srv_sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            text = data.decode("utf-8", errors="ignore")
+            parts = text.split(":")
+            if len(parts) >= 4 and parts[2] == "UP_START":
+                srv_sock.sendto(f"VXUDP1:UP_READY:{parts[3]}".encode(), addr)
+            elif len(parts) >= 4 and parts[2] == "UP_END":
+                srv_sock.sendto(f"VXUDP1:UP_OK:{parts[3]}:1400:1:500.00".encode(), addr)
+            elif len(parts) >= 4 and parts[2] == "DOWN_START":
+                run_id = parts[3]
+                # Send only 10KB over 10ms, but report real 700ms server span in DOWN_END
+                for seq in range(10):
+                    srv_sock.sendto(f"VXUDP1:D:{run_id}:{seq}:".encode() + (b"X" * 980), addr)
+                srv_sock.sendto(f"VXUDP1:DOWN_END:{run_id}:10:700.00".encode(), addr)
+                break
+
+    th = threading.Thread(target=_mock_udp_burst, daemon=True)
+    th.start()
+    try:
+        tx, rx = tester_mod._speed_test_udp("127.0.0.1", srv_port, "tok", "VXUDP1", 1000, duration_sec=0.7, timeout_sec=1.0)
+    finally:
+        stop.set()
+        srv_sock.close()
+        th.join(timeout=1.0)
+    # 10KB over clamped >=630ms window must be < 0.5 Mbps (never spiked to ~16 Mbps!)
+    assert tx is not None and rx is not None and rx < 0.5, f"fake spike rx={rx}"

@@ -11,7 +11,7 @@ A modular CLI/TUI & Web Panel tool for managing multi-tunnel **L2TPv3**, **EasyT
    \ \/ / _ \| '__| __/ _ \ \/ / |     / / 
     \  / (_) | |  | ||  __/>  <| |____/ /_ 
      \/ \___/|_|   \__\___/_/\_\______|____|
-                                    v4.9.3
+                                    v4.9.4
 ```
 
 ## ✨ Features
@@ -53,7 +53,7 @@ The installer automatically sets up **all prerequisites** in one step (no prompt
 ### Install Specific Version
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.9.3
+bash <(curl -Ls https://raw.githubusercontent.com/iliya-Developer/VortexL2/main/install.sh) v4.9.4
 ```
 
 ## 🚀 Quick Start

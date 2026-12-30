@@ -12,6 +12,7 @@ Supports:
      local kernel/binary readiness checks when no listener is active.
 """
 
+import array
 import base64
 import hashlib
 import ipaddress
@@ -25,6 +26,7 @@ import ssl
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -54,13 +56,17 @@ def _get_local_ipv4_for_target(target_ip: str) -> str:
         return "127.0.0.1"
 
 
-def _internet_checksum(data: bytes) -> int:
-    """Compute RFC 1071 16-bit one's complement checksum."""
-    if len(data) % 2 == 1:
-        data += b"\x00"
-    total = sum(int.from_bytes(data[i:i + 2], "big") for i in range(0, len(data), 2))
-    while total >> 16:
-        total = (total & 0xFFFF) + (total >> 16)
+def _internet_checksum(data: bytes | bytearray | memoryview) -> int:
+    """Compute RFC 1071 16-bit one's complement checksum using C-level 16-bit array sum."""
+    if len(data) & 1:
+        data = bytes(data) + b"\x00"
+    arr = array.array("H")
+    arr.frombytes(data)
+    total = sum(arr)
+    total = (total & 0xFFFF) + (total >> 16)
+    total = (total & 0xFFFF) + (total >> 16)
+    if sys.byteorder == "little":
+        total = ((total & 0xFF) << 8) | ((total >> 8) & 0xFF)
     return (~total) & 0xFFFF
 
 
@@ -69,14 +75,21 @@ def _build_tcp_pa_segment(
     dst_ip: str,
     src_port: int,
     dst_port: int,
-    payload: bytes,
+    payload: bytes | bytearray | memoryview,
     seq: int = 1,
     ack: int = 1,
     flags: int = 0x18,
-) -> bytes:
+) -> bytearray:
     """Build a raw TCP segment (default flags 0x18 = PSH+ACK, matching Paqet)."""
-    tcp_hdr = struct.pack(
+    seg_len = 20 + len(payload)
+    buf = bytearray(12 + seg_len)
+    buf[0:4] = socket.inet_aton(src_ip)
+    buf[4:8] = socket.inet_aton(dst_ip)
+    struct.pack_into("!BBH", buf, 8, 0, socket.IPPROTO_TCP, seg_len)
+    struct.pack_into(
         "!HHLLBBHHH",
+        buf,
+        12,
         src_port & 0xFFFF,
         dst_port & 0xFFFF,
         seq & 0xFFFFFFFF,
@@ -87,14 +100,10 @@ def _build_tcp_pa_segment(
         0,
         0,
     )
-    segment = tcp_hdr + payload
-    pseudo = (
-        socket.inet_aton(src_ip)
-        + socket.inet_aton(dst_ip)
-        + struct.pack("!BBH", 0, socket.IPPROTO_TCP, len(segment))
-    )
-    csum = _internet_checksum(pseudo + segment)
-    return segment[:16] + struct.pack("!H", csum) + segment[18:]
+    buf[32:] = payload
+    csum = _internet_checksum(buf)
+    struct.pack_into("!H", buf, 12 + 16, csum)
+    return buf[12:]
 
 
 def _parse_ipv4_tcp_packet(data: bytes) -> Optional[Tuple[int, int, int, bytes]]:
@@ -611,19 +620,22 @@ class ProbeServer:
         if sock is None:
             return
         dur_sec = max(0.2, min(3.0, duration_ms / 1000.0))
-        limit_pkts = max(10, min(8000, max_pkts))
+        limit_pkts = max(10, min(30000, max_pkts))
         pkt_size = max(64, min(1400, pad_bytes))
-        deadline = time.perf_counter() + dur_sec
+        pkt = bytearray(b"D" * pkt_size)
+        t_start = time.perf_counter()
+        deadline = t_start + dur_sec
         sent = 0
         try:
             while not self._stop_event.is_set() and sent < limit_pkts and time.perf_counter() < deadline:
                 hdr = f"{magic}:D:{run_id}:{sent}:".encode("utf-8")
-                pkt = hdr + (b"D" * max(0, pkt_size - len(hdr)))
+                pkt[:len(hdr)] = hdr
                 sock.sendto(pkt, addr)
                 sent += 1
-                if sent % 16 == 0:
-                    time.sleep(0.0001)
-            end_pkt = f"{magic}:DOWN_END:{run_id}:{sent}".encode("utf-8")
+                if sent % 64 == 0:
+                    time.sleep(0)
+            span_ms = max(1.0, (time.perf_counter() - t_start) * 1000.0)
+            end_pkt = f"{magic}:DOWN_END:{run_id}:{sent}:{span_ms:.2f}".encode("utf-8")
             for _ in range(3):
                 if self._stop_event.is_set():
                     break
@@ -644,19 +656,22 @@ class ProbeServer:
         if sock is None:
             return
         dur_sec = max(0.2, min(3.0, duration_ms / 1000.0))
-        limit_pkts = max(10, min(6000, max_pkts))
+        limit_pkts = max(10, min(30000, max_pkts))
         pkt_size = max(64, min(1380, pad_bytes))
-        deadline = time.perf_counter() + dur_sec
+        pkt = bytearray(b"R" * pkt_size)
+        t_start = time.perf_counter()
+        deadline = t_start + dur_sec
         sent = 0
         try:
             while not self._stop_event.is_set() and sent < limit_pkts and time.perf_counter() < deadline:
                 hdr = RAW_L2TP_PREFIX + f"D:{run_id}:{sent}:".encode("utf-8")
-                pkt = hdr + (b"R" * max(0, pkt_size - len(hdr)))
+                pkt[:len(hdr)] = hdr
                 sock.sendto(pkt, (target_ip, 0))
                 sent += 1
-                if sent % 16 == 0:
-                    time.sleep(0.0001)
-            end_pkt = RAW_L2TP_PREFIX + f"DOWN_END:{run_id}:{sent}".encode("utf-8")
+                if sent % 64 == 0:
+                    time.sleep(0)
+            span_ms = max(1.0, (time.perf_counter() - t_start) * 1000.0)
+            end_pkt = RAW_L2TP_PREFIX + f"DOWN_END:{run_id}:{sent}:{span_ms:.2f}".encode("utf-8")
             for _ in range(3):
                 if self._stop_event.is_set():
                     break
@@ -839,21 +854,24 @@ class ProbeServer:
         if sock is None:
             return
         dur_sec = max(0.2, min(3.0, duration_ms / 1000.0))
-        limit_pkts = max(10, min(5000, max_pkts))
+        limit_pkts = max(10, min(30000, max_pkts))
         pkt_size = max(64, min(1340, pad_bytes))
         src_ip = _get_local_ipv4_for_target(target_ip)
-        deadline = time.perf_counter() + dur_sec
+        payload = bytearray(b"P" * pkt_size)
+        t_start = time.perf_counter()
+        deadline = t_start + dur_sec
         sent = 0
         try:
             while not self._stop_event.is_set() and sent < limit_pkts and time.perf_counter() < deadline:
                 hdr = RAW_PAQET_PREFIX + f"D:{run_id}:{sent}:".encode("utf-8")
-                payload = hdr + (b"P" * max(0, pkt_size - len(hdr)))
+                payload[:len(hdr)] = hdr
                 seg = _build_tcp_pa_segment(src_ip, target_ip, self.bound_port, dst_port, payload, seq=sent + 1)
                 sock.sendto(seg, (target_ip, 0))
                 sent += 1
-                if sent % 16 == 0:
-                    time.sleep(0.0001)
-            end_payload = RAW_PAQET_PREFIX + f"DOWN_END:{run_id}:{sent}".encode("utf-8")
+                if sent % 64 == 0:
+                    time.sleep(0)
+            span_ms = max(1.0, (time.perf_counter() - t_start) * 1000.0)
+            end_payload = RAW_PAQET_PREFIX + f"DOWN_END:{run_id}:{sent}:{span_ms:.2f}".encode("utf-8")
             end_seg = _build_tcp_pa_segment(src_ip, target_ip, self.bound_port, dst_port, end_payload, seq=sent + 1)
             for _ in range(3):
                 if self._stop_event.is_set():
@@ -1661,7 +1679,7 @@ def _speed_test_tcp(
     chunk = b"X" * 65536
     io_timeout = max(timeout_sec, dur + 2.5)
 
-    def _up_worker() -> int:
+    def _up_worker() -> Tuple[int, float, float, float]:
         try:
             with socket.create_connection((target_ip, port), timeout=timeout_sec) as sock:
                 try:
@@ -1669,9 +1687,10 @@ def _speed_test_tcp(
                 except OSError:
                     pass
                 sock.settimeout(io_timeout)
+                t_start = time.perf_counter()
                 sock.sendall(f"VXTCP1:{token}:SPEED_UP\n".encode("utf-8"))
                 sent = 0
-                deadline = time.perf_counter() + dur
+                deadline = t_start + dur
                 while sent < max_bytes and time.perf_counter() < deadline:
                     sock.sendall(chunk)
                     sent += len(chunk)
@@ -1682,17 +1701,27 @@ def _speed_test_tcp(
                     if not part:
                         break
                     buf += part
+                t_end = time.perf_counter()
                 line = buf.split(b"\n", 1)[0].decode("utf-8", errors="ignore").strip()
                 if line.startswith("VXTCP1:SPEED_UP_OK:"):
                     parts = line.split(":")
                     if len(parts) >= 3 and parts[2].isdigit():
-                        return int(parts[2])
+                        srv_dt = 0.0
+                        if len(parts) >= 4:
+                            try:
+                                srv_dt = float(parts[3]) / 1000.0
+                            except ValueError:
+                                srv_dt = 0.0
+                        return int(parts[2]), t_start, t_end, srv_dt
         except Exception:
             pass
-        return 0
+        return 0, 0.0, 0.0, 0.0
 
-    def _down_worker() -> int:
+    def _down_worker() -> Tuple[int, float, float, float]:
         rx = 0
+        t_start = 0.0
+        t_first = 0.0
+        t_end = 0.0
         try:
             with socket.create_connection((target_ip, port), timeout=timeout_sec) as sock:
                 try:
@@ -1700,27 +1729,42 @@ def _speed_test_tcp(
                 except OSError:
                     pass
                 sock.settimeout(io_timeout)
+                t_start = time.perf_counter()
                 sock.sendall(f"VXTCP1:{token}:SPEED_DOWN:{int(dur * 1000)}:{max_bytes}\n".encode("utf-8"))
                 while True:
                     part = sock.recv(65536)
                     if not part:
                         break
+                    if t_first == 0.0:
+                        t_first = time.perf_counter()
                     rx += len(part)
+                t_end = time.perf_counter()
         except Exception:
             pass
-        return rx
+        return rx, t_start, t_first, t_end
 
-    t_up0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=streams) as pool:
-        up_bytes = sum(pool.map(lambda _: _up_worker(), range(streams)))
-    up_dt = max(0.005, time.perf_counter() - t_up0)
-    tx_mbps = round((up_bytes * 8.0) / (up_dt * 1_000_000.0), 1) if up_bytes > 0 else None
+        up_res = [r for r in pool.map(lambda _: _up_worker(), range(streams)) if r[0] > 0]
+    up_bytes = sum(r[0] for r in up_res)
+    if up_bytes > 0:
+        wall_dt = max(r[2] for r in up_res) - min(r[1] for r in up_res)
+        srv_dts = [r[3] for r in up_res if r[3] > 0]
+        # Prefer server receive span when >50% of wall time (eliminates final shutdown RTT wait)
+        up_dt = max(0.005, max(srv_dts) if (srv_dts and max(srv_dts) >= wall_dt * 0.5) else wall_dt)
+        tx_mbps = round((up_bytes * 8.0) / (up_dt * 1_000_000.0), 1)
+    else:
+        tx_mbps = None
 
-    t_dn0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=streams) as pool:
-        dn_bytes = sum(pool.map(lambda _: _down_worker(), range(streams)))
-    dn_dt = max(0.005, time.perf_counter() - t_dn0)
-    rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1) if dn_bytes > 0 else None
+        dn_res = [r for r in pool.map(lambda _: _down_worker(), range(streams)) if r[0] > 0]
+    dn_bytes = sum(r[0] for r in dn_res)
+    if dn_bytes > 0:
+        span_first = max(r[3] for r in dn_res) - min(r[2] for r in dn_res)
+        span_req = max(r[3] for r in dn_res) - min(r[1] for r in dn_res)
+        dn_dt = max(0.005, span_first if span_first >= max(0.15, dur * 0.4) else span_req)
+        rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1)
+    else:
+        rx_mbps = None
 
     return tx_mbps, rx_mbps
 
@@ -1774,13 +1818,14 @@ def _speed_test_ws(
             raise RuntimeError("WebSocket upgrade rejected")
         return sock, raw_sock
 
-    def _up_worker() -> int:
+    def _up_worker() -> Tuple[int, float, float]:
         sock = raw_sock = None
         try:
             sock, raw_sock = _open_ws()
+            t_start = time.perf_counter()
             sock.sendall(_ws_encode_frame(f"VXWS1:{token}:SPEED_UP".encode("utf-8"), mask=True, opcode=0x1))
             sent = 0
-            deadline = time.perf_counter() + dur
+            deadline = t_start + dur
             while sent < max_bytes and time.perf_counter() < deadline:
                 sock.sendall(bulk_frame)
                 sent += 32768
@@ -1793,8 +1838,9 @@ def _speed_test_ws(
                 if op == 0x1:
                     txt = pay.decode("utf-8", errors="ignore")
                     if txt.startswith("VXWS1:SPEED_UP_OK:"):
-                        val = txt.split(":", 2)[2]
-                        return int(val) if val.isdigit() else 0
+                        t_end = time.perf_counter()
+                        val = txt.split(":", 3)[2]
+                        return (int(val) if val.isdigit() else 0), t_start, t_end
         except Exception:
             pass
         finally:
@@ -1804,13 +1850,17 @@ def _speed_test_ws(
                         s.close()
                     except Exception:
                         pass
-        return 0
+        return 0, 0.0, 0.0
 
-    def _down_worker() -> int:
+    def _down_worker() -> Tuple[int, float, float, float]:
         sock = raw_sock = None
         rx = 0
+        t_start = 0.0
+        t_first = 0.0
+        t_end = 0.0
         try:
             sock, raw_sock = _open_ws()
+            t_start = time.perf_counter()
             sock.sendall(
                 _ws_encode_frame(
                     f"VXWS1:{token}:SPEED_DOWN:{int(dur * 1000)}:{max_bytes}".encode("utf-8"),
@@ -1824,10 +1874,14 @@ def _speed_test_ws(
                     break
                 op, pay = frame
                 if op == 0x2:
+                    if t_first == 0.0:
+                        t_first = time.perf_counter()
                     rx += len(pay)
+                    t_end = time.perf_counter()
                 elif op == 0x1:
                     txt = pay.decode("utf-8", errors="ignore")
                     if txt.startswith("VXWS1:SPEED_DOWN_END:"):
+                        t_end = time.perf_counter()
                         break
         except Exception:
             pass
@@ -1838,19 +1892,27 @@ def _speed_test_ws(
                         s.close()
                     except Exception:
                         pass
-        return rx
+        return rx, t_start, t_first, t_end
 
-    t_up0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=streams) as pool:
-        up_bytes = sum(pool.map(lambda _: _up_worker(), range(streams)))
-    up_dt = max(0.005, time.perf_counter() - t_up0)
-    tx_mbps = round((up_bytes * 8.0) / (up_dt * 1_000_000.0), 1) if up_bytes > 0 else None
+        up_res = [r for r in pool.map(lambda _: _up_worker(), range(streams)) if r[0] > 0]
+    up_bytes = sum(r[0] for r in up_res)
+    if up_bytes > 0:
+        up_dt = max(0.005, max(r[2] for r in up_res) - min(r[1] for r in up_res))
+        tx_mbps = round((up_bytes * 8.0) / (up_dt * 1_000_000.0), 1)
+    else:
+        tx_mbps = None
 
-    t_dn0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=streams) as pool:
-        dn_bytes = sum(pool.map(lambda _: _down_worker(), range(streams)))
-    dn_dt = max(0.005, time.perf_counter() - t_dn0)
-    rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1) if dn_bytes > 0 else None
+        dn_res = [r for r in pool.map(lambda _: _down_worker(), range(streams)) if r[0] > 0]
+    dn_bytes = sum(r[0] for r in dn_res)
+    if dn_bytes > 0:
+        span_first = max(r[3] for r in dn_res) - min(r[2] for r in dn_res)
+        span_req = max(r[3] for r in dn_res) - min(r[1] for r in dn_res)
+        dn_dt = max(0.005, span_first if span_first >= max(0.15, dur * 0.4) else span_req)
+        rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1)
+    else:
+        rx_mbps = None
 
     return tx_mbps, rx_mbps
 
@@ -1865,7 +1927,7 @@ def _speed_test_udp(
     timeout_sec: float = 2.0,
 ) -> Tuple[Optional[float], Optional[float]]:
     dur = max(0.2, min(3.0, duration_sec))
-    max_pkts = 6000
+    max_pkts = 30000
     pkt_size = max(64, min(1400, pad_bytes))
     tx_mbps: Optional[float] = None
     rx_mbps: Optional[float] = None
@@ -1891,16 +1953,17 @@ def _speed_test_udp(
             except socket.timeout:
                 continue
         if ready:
+            pkt = bytearray(b"U" * pkt_size)
             t_send0 = time.perf_counter()
             deadline = t_send0 + dur
             seq = 0
             while seq < max_pkts and time.perf_counter() < deadline:
                 hdr = f"{magic}:{token}:D:{run_up}:{seq}:".encode("utf-8")
-                pkt = hdr + (b"U" * max(0, pkt_size - len(hdr)))
+                pkt[:len(hdr)] = hdr
                 sock.sendto(pkt, (target_ip, port))
                 seq += 1
-                if seq % 8 == 0:
-                    time.sleep(0.0002)
+                if seq % 64 == 0:
+                    time.sleep(0)
             send_dt = max(0.005, time.perf_counter() - t_send0)
             sock.settimeout(min(0.5, timeout_sec))
             for _ in range(3):
@@ -1923,7 +1986,12 @@ def _speed_test_udp(
         dn_bytes = 0
         first_rx: Optional[float] = None
         last_rx: Optional[float] = None
+        srv_span_sec: Optional[float] = None
         for _attempt in range(3):
+            dn_bytes = 0
+            first_rx = None
+            last_rx = None
+            srv_span_sec = None
             run_dn = secrets.token_hex(4)
             sock.sendto(
                 f"{magic}:{token}:DOWN_START:{run_dn}:{pkt_size}:{int(dur * 1000)}:{max_pkts}".encode("utf-8"),
@@ -1943,13 +2011,20 @@ def _speed_test_udp(
                         last_rx = now
                         dn_bytes += len(data)
                     elif data.startswith(end_prefix):
+                        ep = data.decode("utf-8", errors="ignore").split(":")
+                        if len(ep) >= 5:
+                            try:
+                                srv_span_sec = float(ep[4]) / 1000.0
+                            except ValueError:
+                                pass
                         break
                 except socket.timeout:
                     break
             if dn_bytes > 0:
                 break
         if dn_bytes > 0 and first_rx is not None and last_rx is not None:
-            dn_dt = max(0.005, last_rx - first_rx)
+            min_dt = (srv_span_sec * 0.9) if srv_span_sec else (dur * 0.85)
+            dn_dt = max(0.005, last_rx - first_rx, min_dt)
             rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1)
     except Exception:
         pass
@@ -1966,7 +2041,7 @@ def _speed_test_raw_ip(
     timeout_sec: float = 2.0,
 ) -> Tuple[Optional[float], Optional[float]]:
     dur = max(0.2, min(3.0, duration_sec))
-    max_pkts = 5000
+    max_pkts = 30000
     pkt_size = max(64, min(1380, pad_bytes))
     tx_mbps: Optional[float] = None
     rx_mbps: Optional[float] = None
@@ -2004,16 +2079,17 @@ def _speed_test_raw_ip(
                 break
 
         if ready:
+            pkt = bytearray(b"R" * pkt_size)
             t_send0 = time.perf_counter()
             deadline = t_send0 + dur
             seq = 0
             while seq < max_pkts and time.perf_counter() < deadline:
                 hdr = RAW_L2TP_PREFIX + f"{token}:D:{run_up}:{seq}:".encode("utf-8")
-                pkt = hdr + (b"R" * max(0, pkt_size - len(hdr)))
+                pkt[:len(hdr)] = hdr
                 sock.sendto(pkt, (target_ip, 0))
                 seq += 1
-                if seq % 8 == 0:
-                    time.sleep(0.0002)
+                if seq % 64 == 0:
+                    time.sleep(0)
             send_dt = max(0.005, time.perf_counter() - t_send0)
             ok_prefix = RAW_L2TP_PREFIX + f"UP_OK:{run_up}:".encode("utf-8")
             got_ok = False
@@ -2046,7 +2122,12 @@ def _speed_test_raw_ip(
         dn_bytes = 0
         first_rx: Optional[float] = None
         last_rx: Optional[float] = None
+        srv_span_sec: Optional[float] = None
         for _attempt in range(3):
+            dn_bytes = 0
+            first_rx = None
+            last_rx = None
+            srv_span_sec = None
             run_dn = secrets.token_hex(4)
             sock.sendto(
                 RAW_L2TP_PREFIX + f"{token}:DOWN_START:{run_dn}:{pkt_size}:{int(dur * 1000)}:{max_pkts}".encode("utf-8"),
@@ -2070,13 +2151,20 @@ def _speed_test_raw_ip(
                         last_rx = now
                         dn_bytes += len(payload)
                     elif payload.startswith(end_prefix):
+                        ep = payload[len(RAW_L2TP_PREFIX):].decode("utf-8", errors="ignore").split(":")
+                        if len(ep) >= 4:
+                            try:
+                                srv_span_sec = float(ep[3]) / 1000.0
+                            except ValueError:
+                                pass
                         break
                 except socket.timeout:
                     break
             if dn_bytes > 0:
                 break
         if dn_bytes > 0 and first_rx is not None and last_rx is not None:
-            dn_dt = max(0.005, last_rx - first_rx)
+            min_dt = (srv_span_sec * 0.9) if srv_span_sec else (dur * 0.85)
+            dn_dt = max(0.005, last_rx - first_rx, min_dt)
             rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1)
     except Exception:
         pass
@@ -2232,7 +2320,7 @@ def _speed_test_raw_paqet_tcp(
 ) -> Tuple[Optional[float], Optional[float]]:
     """Bidirectional bulk speed test using raw TCP PSH+ACK packets (Paqet wire pattern)."""
     dur = max(0.2, min(3.0, duration_sec))
-    max_pkts = 5000
+    max_pkts = 30000
     pkt_size = max(64, min(1340, pad_bytes))
     tx_mbps: Optional[float] = None
     rx_mbps: Optional[float] = None
@@ -2252,7 +2340,7 @@ def _speed_test_raw_paqet_tcp(
     if client_port == port:
         client_port += 1
 
-    def _send_seg(payload: bytes, seq: int = 1) -> None:
+    def _send_seg(payload: bytes | bytearray | memoryview, seq: int = 1) -> None:
         seg = _build_tcp_pa_segment(src_ip, target_ip, client_port, port, payload, seq=seq)
         sock.sendto(seg, (target_ip, 0))
 
@@ -2283,16 +2371,17 @@ def _speed_test_raw_paqet_tcp(
                 break
 
         if ready:
+            pay = bytearray(b"P" * pkt_size)
             t_send0 = time.perf_counter()
             deadline = t_send0 + dur
             seq = 0
             while seq < max_pkts and time.perf_counter() < deadline:
                 hdr = RAW_PAQET_PREFIX + f"{token}:D:{run_up}:{seq}:".encode("utf-8")
-                pay = hdr + (b"P" * max(0, pkt_size - len(hdr)))
+                pay[:len(hdr)] = hdr
                 _send_seg(pay, seq=seq + 1)
                 seq += 1
-                if seq % 8 == 0:
-                    time.sleep(0.0002)
+                if seq % 64 == 0:
+                    time.sleep(0)
             send_dt = max(0.005, time.perf_counter() - t_send0)
             ok_prefix = RAW_PAQET_PREFIX + f"UP_OK:{run_up}:".encode("utf-8")
             got_ok = False
@@ -2327,7 +2416,12 @@ def _speed_test_raw_paqet_tcp(
         dn_bytes = 0
         first_rx: Optional[float] = None
         last_rx: Optional[float] = None
+        srv_span_sec: Optional[float] = None
         for _attempt in range(3):
+            dn_bytes = 0
+            first_rx = None
+            last_rx = None
+            srv_span_sec = None
             run_dn = secrets.token_hex(4)
             _send_seg(
                 RAW_PAQET_PREFIX + f"{token}:DOWN_START:{run_dn}:{pkt_size}:{int(dur * 1000)}:{max_pkts}".encode("utf-8")
@@ -2354,13 +2448,20 @@ def _speed_test_raw_paqet_tcp(
                         last_rx = now
                         dn_bytes += len(pay)
                     elif pay.startswith(end_prefix):
+                        ep = pay[len(RAW_PAQET_PREFIX):].decode("utf-8", errors="ignore").split(":")
+                        if len(ep) >= 4:
+                            try:
+                                srv_span_sec = float(ep[3]) / 1000.0
+                            except ValueError:
+                                pass
                         break
                 except socket.timeout:
                     break
             if dn_bytes > 0:
                 break
         if dn_bytes > 0 and first_rx is not None and last_rx is not None:
-            dn_dt = max(0.005, last_rx - first_rx)
+            min_dt = (srv_span_sec * 0.9) if srv_span_sec else (dur * 0.85)
+            dn_dt = max(0.005, last_rx - first_rx, min_dt)
             rx_mbps = round((dn_bytes * 8.0) / (dn_dt * 1_000_000.0), 1)
     except Exception:
         pass
